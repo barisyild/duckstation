@@ -47,6 +47,18 @@ std::array<u8, RAM_SIZE>& GetWritableRAM();
 bool IsAudioOutputMuted();
 void SetAudioOutputMuted(bool muted);
 
+/// Holds back the output, for when it is not certain yet that it's going to be heard. Disabling sends what's left.
+void SetAudioOutputDeferred(bool deferred);
+
+/// Number of frames which are being held back.
+u32 GetDeferredAudioFrames();
+
+/// Sends the oldest frames to the audio stream.
+void FlushDeferredAudio(u32 num_frames);
+
+/// Throws away everything that is being held back.
+void DiscardDeferredAudio();
+
 AudioStream* GetOutputStream();
 void RecreateOutputStream();
 

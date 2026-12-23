@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: (GPL-3.0 OR CC-BY-NC-ND-4.0)
 
 #include "gpu.h"
+#include "cpu_data_flow.h"
 #include "dma.h"
 #include "gpu_shadergen.h"
 #include "host.h"
@@ -34,6 +35,7 @@
 #include <cmath>
 #include <numbers>
 #include <thread>
+#include <type_traits>
 
 Log_SetChannel(GPU);
 
@@ -78,6 +80,7 @@ GPU::~GPU()
   s_crtc_tick_event.Deactivate();
 
   JoinScreenshotThreads();
+  GPU::DestroyFrameGenResources();
   DestroyDeinterlaceTextures();
   g_gpu_device->RecycleTexture(std::move(m_chroma_smoothing_texture));
 
@@ -385,6 +388,255 @@ void GPU::RestoreDeviceContext()
 {
 }
 
+bool GPU::SupportsFrameGeneration() const
+{
+  return false;
+}
+
+bool GPU::CanGenerateFrames() const
+{
+  // Fields of an interlaced image are drawn one after another, and there is no geometry in videos.
+  return (SupportsFrameGeneration() && !m_GPUSTAT.vertical_interlace && !m_GPUSTAT.display_area_color_depth_24 &&
+          !IsDisplayDisabled() && !g_settings.debugging.show_vram);
+}
+
+void GPU::SetFrameGenRecordList(FrameGen::List* list)
+{
+  DebugAssert(m_frame_gen_mode != FrameGenMode::Replay);
+  m_frame_gen_list = list;
+  m_frame_gen_mode = list ? FrameGenMode::Record : FrameGenMode::Disabled;
+}
+
+void GPU::FinishFrameGenList()
+{
+  FlushRender();
+
+  m_frame_gen_list->Finish(m_fifo.GetSize());
+  CPU::DataFlow::AddToList(m_frame_gen_list);
+  if (m_GPUSTAT.SkipDrawingToActiveField())
+    m_frame_gen_list->Invalidate();
+}
+
+bool GPU::SaveFrameGenStart(u32 slot, bool save_vram)
+{
+  return false;
+}
+
+bool GPU::DrawFrameGenList(const FrameGen::List& list, u32 slot, float t, bool keep_start)
+{
+  return false;
+}
+
+/// Copies structures which have bit fields in them, those can't be assigned.
+template<typename T>
+ALWAYS_INLINE static void CopyRegisters(T* dst, const T& src)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  std::memcpy(dst, &src, sizeof(T));
+}
+
+void GPU::SaveFrameGenRegisters(FrameGenRegisters* regs)
+{
+  regs->GPUSTAT_bits = m_GPUSTAT.bits;
+  CopyRegisters(&regs->draw_mode, m_draw_mode);
+  regs->drawing_area = m_drawing_area;
+  regs->drawing_offset = m_drawing_offset;
+  regs->clamped_drawing_area = m_clamped_drawing_area;
+  regs->drawing_area_changed = m_drawing_area_changed;
+  CopyRegisters(&regs->crtc_state, m_crtc_state);
+  regs->blitter_state = m_blitter_state;
+  regs->command_total_words = m_command_total_words;
+  regs->pending_command_ticks = m_pending_command_ticks;
+  regs->GPUREAD_latch = m_GPUREAD_latch;
+  regs->current_clut_reg_bits = m_current_clut_reg_bits;
+  regs->current_clut_is_8bit = m_current_clut_is_8bit;
+  regs->set_texture_disable_mask = m_set_texture_disable_mask;
+  regs->vram_transfer = m_vram_transfer;
+  regs->fifo.resize(m_fifo.GetSize());
+  for (u32 i = 0; i < m_fifo.GetSize(); i++)
+    regs->fifo[i] = m_fifo.Peek(i);
+  regs->blit_buffer = m_blit_buffer;
+  regs->blit_remaining_words = m_blit_remaining_words;
+  CopyRegisters(&regs->render_command, m_render_command);
+  regs->counters = m_counters;
+}
+
+void GPU::LoadFrameGenRegisters(const FrameGenRegisters& regs)
+{
+  m_GPUSTAT.bits = regs.GPUSTAT_bits;
+  CopyRegisters(&m_draw_mode, regs.draw_mode);
+  m_drawing_area = regs.drawing_area;
+  m_drawing_offset = regs.drawing_offset;
+  m_clamped_drawing_area = regs.clamped_drawing_area;
+  m_drawing_area_changed = regs.drawing_area_changed;
+  CopyRegisters(&m_crtc_state, regs.crtc_state);
+  m_blitter_state = regs.blitter_state;
+  m_command_total_words = regs.command_total_words;
+  m_pending_command_ticks = regs.pending_command_ticks;
+  m_GPUREAD_latch = regs.GPUREAD_latch;
+  m_current_clut_reg_bits = regs.current_clut_reg_bits;
+  m_current_clut_is_8bit = regs.current_clut_is_8bit;
+  m_set_texture_disable_mask = regs.set_texture_disable_mask;
+  m_vram_transfer = regs.vram_transfer;
+  m_fifo.Clear();
+  if (!regs.fifo.empty())
+    m_fifo.PushRange(regs.fifo.data(), static_cast<u32>(regs.fifo.size()));
+  m_blit_buffer = regs.blit_buffer;
+  m_blit_remaining_words = regs.blit_remaining_words;
+  CopyRegisters(&m_render_command, regs.render_command);
+  m_counters = regs.counters;
+}
+
+void GPU::ReplayFrameGenList(const FrameGen::List& list, float t)
+{
+  const FrameGenMode prev_mode = std::exchange(m_frame_gen_mode, FrameGenMode::Replay);
+  m_frame_gen_replay_list = &list;
+  m_frame_gen_replay_index = 0;
+  m_frame_gen_time = t;
+
+  // Force everything that is derived from the registers to be updated.
+  m_draw_mode.texture_page_changed = true;
+  m_draw_mode.texture_window_changed = true;
+  m_drawing_area_changed = true;
+
+  // The game has read this already.
+  if (m_blitter_state == BlitterState::ReadingVRAM)
+  {
+    m_blitter_state = BlitterState::Idle;
+    m_vram_transfer = {};
+  }
+
+  size_t position = 0;
+  const auto execute = [this, &list, &position](size_t end) {
+    for (;;)
+    {
+      const u32 count = static_cast<u32>(std::min<size_t>(end - position, m_fifo.GetSpace()));
+      if (count > 0)
+      {
+        m_fifo.PushRange(&list.GetWords()[position], count);
+        position += count;
+      }
+
+      // There's nobody who waits for the GPU, so it does not matter how long the commands take.
+      const u32 size_before = m_fifo.GetSize();
+      m_pending_command_ticks = 0;
+      TryExecuteCommands();
+      if (m_fifo.IsEmpty() ? (position == end) : (m_fifo.GetSize() == size_before))
+        break;
+    }
+  };
+  for (const FrameGen::Addition& addition : list.GetAdditions())
+  {
+    execute(addition.position);
+    if (m_fifo.IsEmpty() && m_blitter_state == BlitterState::Idle)
+      ReplayFrameGenAddition(addition);
+  }
+  execute(list.GetNumExecutedWords());
+
+  FlushRender();
+  m_frame_gen_replay_list = nullptr;
+  m_frame_gen_mode = prev_mode;
+}
+
+void GPU::ReplayFrameGenAddition(const FrameGen::Addition& addition)
+{
+  const u16 draw_mode = m_draw_mode.mode_reg.bits;
+  const u16 palette = m_draw_mode.palette_reg.bits;
+  const u32 texture_window = m_draw_mode.texture_window_value;
+  SetDrawMode(addition.prim.draw_mode);
+  SetTextureWindow(addition.prim.texture_window);
+
+  m_frame_gen_replay_addition = &addition.prim;
+  m_fifo.PushRange(addition.words.data(), addition.num_words);
+  m_pending_command_ticks = 0;
+  TryExecuteCommands();
+  m_frame_gen_replay_addition = nullptr;
+
+  // The list doesn't know about this.
+  SetDrawMode(draw_mode);
+  SetTexturePalette(palette);
+  SetTextureWindow(texture_window);
+}
+
+void GPU::GetFrameGenDisplay(FrameGenDisplay* display) const
+{
+  display->texture = m_display_texture;
+  display->depth_buffer = m_display_depth_buffer;
+  display->view_x = m_display_texture_view_x;
+  display->view_y = m_display_texture_view_y;
+  display->view_width = m_display_texture_view_width;
+  display->view_height = m_display_texture_view_height;
+  CopyRegisters(&display->crtc_state, m_crtc_state);
+  display->GPUSTAT_bits = m_GPUSTAT.bits;
+}
+
+void GPU::SetFrameGenDisplay(const FrameGenDisplay& display)
+{
+  m_display_texture = display.texture;
+  m_display_depth_buffer = display.depth_buffer;
+  m_display_texture_view_x = display.view_x;
+  m_display_texture_view_y = display.view_y;
+  m_display_texture_view_width = display.view_width;
+  m_display_texture_view_height = display.view_height;
+  CopyRegisters(&m_crtc_state, display.crtc_state);
+  m_GPUSTAT.bits = display.GPUSTAT_bits;
+}
+
+bool GPU::CaptureDisplay(u32 index)
+{
+  FrameGenDisplay& capture = m_frame_gen_captures[index];
+  GetFrameGenDisplay(&capture);
+  capture.depth_buffer = nullptr;
+  if (!capture.texture)
+    return true;
+
+  std::unique_ptr<GPUTexture>& texture = m_frame_gen_capture_textures[index];
+  const u32 width = static_cast<u32>(capture.view_width);
+  const u32 height = static_cast<u32>(capture.view_height);
+  if (!texture || texture->GetWidth() != width || texture->GetHeight() != height ||
+      texture->GetFormat() != capture.texture->GetFormat())
+  {
+    g_gpu_device->RecycleTexture(std::move(texture));
+    texture =
+      g_gpu_device->FetchTexture(width, height, 1, 1, 1, GPUTexture::Type::RenderTarget, capture.texture->GetFormat());
+    if (!texture)
+    {
+      ERROR_LOG("Failed to allocate {}x{} capture texture", width, height);
+      capture.texture = nullptr;
+      return false;
+    }
+  }
+
+  g_gpu_device->CopyTextureRegion(texture.get(), 0, 0, 0, 0, capture.texture, static_cast<u32>(capture.view_x),
+                                  static_cast<u32>(capture.view_y), 0, 0, width, height);
+  capture.texture = texture.get();
+  capture.view_x = 0;
+  capture.view_y = 0;
+  return true;
+}
+
+void GPU::BeginFrameGenShow(std::optional<u32> capture_index)
+{
+  FlushRender();
+  GetFrameGenDisplay(&m_frame_gen_saved_display);
+  SetFrameGenDisplay(capture_index.has_value() ? m_frame_gen_captures[capture_index.value()] : m_frame_gen_image);
+}
+
+void GPU::EndFrameGenShow()
+{
+  SetFrameGenDisplay(m_frame_gen_saved_display);
+}
+
+void GPU::DestroyFrameGenResources()
+{
+  m_frame_gen_image.texture = nullptr;
+  m_frame_gen_image.depth_buffer = nullptr;
+  for (FrameGenDisplay& capture : m_frame_gen_captures)
+    capture.texture = nullptr;
+  for (std::unique_ptr<GPUTexture>& texture : m_frame_gen_capture_textures)
+    g_gpu_device->RecycleTexture(std::move(texture));
+}
+
 void GPU::UpdateDMARequest()
 {
   switch (m_blitter_state)
@@ -477,6 +729,8 @@ void GPU::WriteRegister(u32 offset, u32 value)
   {
     case 0x00:
       m_fifo.Push(value);
+      if (m_frame_gen_mode == FrameGenMode::Record)
+        m_frame_gen_list->AddWord(value);
       ExecuteCommands();
       return;
 
@@ -1225,6 +1479,8 @@ void GPU::WriteGP1(u32 value)
       DEBUG_LOG("GP1 reset GPU");
       s_command_tick_event.InvokeEarly();
       SynchronizeCRTC();
+      if (m_frame_gen_mode == FrameGenMode::Record)
+        m_frame_gen_list->Invalidate();
       SoftReset();
     }
     break;
@@ -1234,6 +1490,10 @@ void GPU::WriteGP1(u32 value)
       DEBUG_LOG("GP1 clear FIFO");
       s_command_tick_event.InvokeEarly();
       SynchronizeCRTC();
+
+      // commands which get lost are part of the recording
+      if (m_frame_gen_mode == FrameGenMode::Record && (!m_fifo.IsEmpty() || m_blitter_state != BlitterState::Idle))
+        m_frame_gen_list->Invalidate();
 
       // flush partial writes
       if (m_blitter_state == BlitterState::WritingVRAM)
@@ -1296,6 +1556,7 @@ void GPU::WriteGP1(u32 value)
         m_crtc_state.regs.display_address_start = new_value;
         UpdateCRTCDisplayParameters();
         OnBufferSwapped();
+        System::OnBufferSwapped();
       }
     }
     break;
@@ -1374,7 +1635,10 @@ void GPU::WriteGP1(u32 value)
 
     case 0x09: // Allow texture disable
     {
-      m_set_texture_disable_mask = ConvertToBoolUnchecked(param & 0x01);
+      const bool new_mask = ConvertToBoolUnchecked(param & 0x01);
+      if (m_frame_gen_mode == FrameGenMode::Record && m_set_texture_disable_mask != new_mask)
+        m_frame_gen_list->Invalidate();
+      m_set_texture_disable_mask = new_mask;
       DEBUG_LOG("Set texture disable mask <- {}", m_set_texture_disable_mask ? "allowed" : "ignored");
     }
     break;

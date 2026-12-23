@@ -13,6 +13,12 @@ void Reset();
 bool DoState(StateWrapper& sw);
 void UpdateAspectRatio();
 
+/// Returns how camera space is mapped to the screen, including the widescreen hack.
+void GetProjection(const TransformRegs& regs, float* offset_x, float* offset_y, float* scale_x, float* scale_y);
+
+/// Returns the registers which are used for transforming vertices at the moment.
+TransformRegs GetTransformRegs();
+
 // control registers are offset by +32
 u32 ReadRegister(u32 index);
 void WriteRegister(u32 index, u32 value);

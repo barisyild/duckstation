@@ -3,6 +3,7 @@
 
 #include "gpu_hw.h"
 #include "cpu_core.h"
+#include "cpu_data_flow.h"
 #include "cpu_pgxp.h"
 #include "gpu_hw_shadergen.h"
 #include "gpu_sw_backend.h"
@@ -27,6 +28,7 @@
 #include "IconsEmoji.h"
 #include "imgui.h"
 
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -919,6 +921,7 @@ void GPU_HW::DeactivateROV()
 
 void GPU_HW::DestroyBuffers()
 {
+  DestroyFrameGenResources();
   ClearDisplayTexture();
 
   DebugAssert((m_batch_vertex_ptr != nullptr) == (m_batch_index_ptr != nullptr));
@@ -2331,6 +2334,12 @@ void GPU_HW::DrawLine(const GSVector4 bounds, u32 col0, u32 col1, float depth)
   m_batch_index_space -= 6;
 }
 
+/// Rounds a coordinate to the closest pixel of the upscaled framebuffer, or leaves it alone if scale is zero.
+ALWAYS_INLINE static float SnapToPixels(float value, float scale)
+{
+  return (scale != 0.0f) ? (std::floor(value * scale + 0.5f) / scale) : value;
+}
+
 void GPU_HW::LoadVertices()
 {
   if (m_GPUSTAT.check_mask_before_draw)
@@ -2353,11 +2362,18 @@ void GPU_HW::LoadVertices()
       u32 num_vertices = rc.quad_polygon ? 4 : 3;
       std::array<BatchVertex, 4> vertices;
       std::array<GSVector2i, 4> native_vertex_positions;
-      std::array<u16, 4> native_texcoords;
-      bool valid_w = g_settings.gpu_pgxp_texture_correction;
+      std::array<u16, 4> native_texcoords = {};
+      std::array<u32, 4> vertex_colors;
+      std::array<float, 4> precise_w;
+      std::array<u64, 4> maddrs_and_positions;
+      const FrameGen::Primitive* const replay_prim = GetFrameGenReplayPrimitive();
+      bool precise = pgxp;
       for (u32 i = 0; i < num_vertices; i++)
       {
-        const u32 vert_color = (shaded && i > 0) ? (FifoPop() & UINT32_C(0x00FFFFFF)) : first_color;
+        u32 vert_color = (shaded && i > 0) ? (FifoPop() & UINT32_C(0x00FFFFFF)) : first_color;
+        if (replay_prim)
+          vert_color = replay_prim->GetColor(i, m_frame_gen_time);
+        vertex_colors[i] = vert_color;
         const u32 color = raw_texture ? UINT32_C(0x00808080) : vert_color;
         const u64 maddr_and_pos = m_fifo.Pop();
         const GPUVertexPosition vp{Truncate32(maddr_and_pos)};
@@ -2368,19 +2384,33 @@ void GPU_HW::LoadVertices()
         vertices[i].Set(static_cast<float>(native_x), static_cast<float>(native_y), depth, 1.0f, color, texpage,
                         texcoord, 0xFFFF0000u);
 
-        if (pgxp)
+        if (replay_prim)
         {
-          valid_w &= CPU::PGXP::GetPreciseVertex(Truncate32(maddr_and_pos >> 32), vp.bits, native_x, native_y,
+          const FrameGen::Vertex pos = replay_prim->GetVertex(i, m_frame_gen_time);
+          const float scale = replay_prim->snap ? static_cast<float>(m_resolution_scale) : 0.0f;
+          vertices[i].x = SnapToPixels(pos.x, scale) + static_cast<float>(m_drawing_offset.x);
+          vertices[i].y = SnapToPixels(pos.y, scale) + static_cast<float>(m_drawing_offset.y);
+          vertices[i].w = pos.w;
+        }
+        else if (pgxp)
+        {
+          precise &= CPU::PGXP::GetPreciseVertex(Truncate32(maddr_and_pos >> 32), vp.bits, native_x, native_y,
                                                  m_drawing_offset.x, m_drawing_offset.y, &vertices[i].x, &vertices[i].y,
                                                  &vertices[i].w);
         }
+        maddrs_and_positions[i] = maddr_and_pos;
+        precise_w[i] = vertices[i].w;
       }
+      if (replay_prim)
+        precise = replay_prim->valid_w;
+
+      const bool valid_w = (precise && g_settings.gpu_pgxp_texture_correction);
       if (pgxp)
       {
         if (!valid_w)
         {
           SetBatchDepthBuffer(false);
-          if (g_settings.gpu_pgxp_disable_2d)
+          if (g_settings.gpu_pgxp_disable_2d && !replay_prim)
           {
             // NOTE: This reads uninitialized data, but it's okay, it doesn't get used.
             for (size_t i = 0; i < vertices.size(); i++)
@@ -2401,6 +2431,22 @@ void GPU_HW::LoadVertices()
         {
           SetBatchDepthBuffer(true);
           CheckForDepthClear(vertices.data(), num_vertices);
+        }
+      }
+
+      FrameGen::Primitive* record_prim = nullptr;
+      if (m_frame_gen_mode == FrameGenMode::Record)
+      {
+        record_prim = &RecordFrameGenPrimitive(std::span<const u64>(maddrs_and_positions.data(), num_vertices));
+        record_prim->SetTexture(rc.bits >> 24, textured ? texpage : 0u,
+                                textured ? std::bit_cast<u64>(native_texcoords) : 0u);
+        record_prim->valid_w = precise;
+        for (u32 i = 0; i < num_vertices; i++)
+        {
+          record_prim->color[i] = vertex_colors[i];
+          record_prim->v[i] =
+            FrameGen::Vertex{vertices[i].x - static_cast<float>(m_drawing_offset.x),
+                             vertices[i].y - static_cast<float>(m_drawing_offset.y), precise ? precise_w[i] : 1.0f};
         }
       }
 
@@ -2438,8 +2484,13 @@ void GPU_HW::LoadVertices()
       const GSVector4i draw_rect_012 = GSVector4i(GSVector4(min_pos_12.min(v0f)).upld(GSVector4(max_pos_12.max(v0f))))
                                          .add32(GSVector4i::cxpr(0, 0, 1, 1));
       const GSVector4i clamped_draw_rect_012 = draw_rect_012.rintersect(m_clamped_drawing_area);
-      const bool first_tri_culled = (draw_rect_012.width() > MAX_PRIMITIVE_WIDTH ||
-                                     draw_rect_012.height() > MAX_PRIMITIVE_HEIGHT || clamped_draw_rect_012.rempty());
+      const bool first_tri_too_large = (!replay_prim && (draw_rect_012.width() > MAX_PRIMITIVE_WIDTH ||
+                                                         draw_rect_012.height() > MAX_PRIMITIVE_HEIGHT));
+      const u8 replay_culled = replay_prim ? replay_prim->GetCulled(m_frame_gen_time) : 0;
+      const bool first_tri_culled =
+        (first_tri_too_large || clamped_draw_rect_012.rempty() || (replay_culled & 1u) != 0);
+      if (record_prim)
+        record_prim->culled |= BoolToUInt8(first_tri_too_large);
       if (first_tri_culled)
       {
         GL_INS_FMT("Culling off-screen/too-large polygon: {},{} {},{} {},{}", native_vertex_positions[0].x,
@@ -2483,9 +2534,12 @@ void GPU_HW::LoadVertices()
         const GSVector4i clamped_draw_rect_123 = draw_rect_123.rintersect(m_clamped_drawing_area);
 
         // Cull polygons which are too large.
+        const bool second_tri_too_large = (!replay_prim && (draw_rect_123.width() > MAX_PRIMITIVE_WIDTH ||
+                                                            draw_rect_123.height() > MAX_PRIMITIVE_HEIGHT));
         const bool second_tri_culled =
-          (draw_rect_123.width() > MAX_PRIMITIVE_WIDTH || draw_rect_123.height() > MAX_PRIMITIVE_HEIGHT ||
-           clamped_draw_rect_123.rempty());
+          (second_tri_too_large || clamped_draw_rect_123.rempty() || (replay_culled & 2u) != 0);
+        if (record_prim)
+          record_prim->culled |= BoolToUInt8(second_tri_too_large) << 1;
         if (second_tri_culled)
         {
           GL_INS_FMT("Culling off-screen/too-large polygon (quad second half): {},{} {},{} {},{}",
@@ -2535,12 +2589,29 @@ void GPU_HW::LoadVertices()
 
     case GPUPrimitive::Rectangle:
     {
-      const u32 color = (rc.texture_enable && rc.raw_texture_enable) ? UINT32_C(0x00808080) : rc.color_for_first_vertex;
-      const GPUVertexPosition vp{FifoPop()};
-      const s32 pos_x = TruncateGPUVertexPosition(m_drawing_offset.x + vp.x);
-      const s32 pos_y = TruncateGPUVertexPosition(m_drawing_offset.y + vp.y);
+      const FrameGen::Primitive* const replay_prim = GetFrameGenReplayPrimitive();
+      const u32 rect_color = replay_prim ? replay_prim->GetColor(0, m_frame_gen_time) : rc.color_for_first_vertex;
+      const u32 color = (rc.texture_enable && rc.raw_texture_enable) ? UINT32_C(0x00808080) : rect_color;
+      const u64 maddr_and_pos = m_fifo.Pop();
+      const GPUVertexPosition vp{Truncate32(maddr_and_pos)};
+      s32 pos_x = TruncateGPUVertexPosition(m_drawing_offset.x + vp.x);
+      s32 pos_y = TruncateGPUVertexPosition(m_drawing_offset.y + vp.y);
+      float pos_x_fraction = 0.0f;
+      float pos_y_fraction = 0.0f;
+      if (replay_prim)
+      {
+        // There's no subpixel precision for sprites, but there are more pixels when upscaling.
+        const FrameGen::Vertex pos = replay_prim->GetVertex(0, m_frame_gen_time);
+        const float x = SnapToPixels(pos.x, static_cast<float>(m_resolution_scale));
+        const float y = SnapToPixels(pos.y, static_cast<float>(m_resolution_scale));
+        pos_x = m_drawing_offset.x + static_cast<s32>(std::floor(x));
+        pos_y = m_drawing_offset.y + static_cast<s32>(std::floor(y));
+        pos_x_fraction = x - std::floor(x);
+        pos_y_fraction = y - std::floor(y);
+      }
 
-      const auto [texcoord_x, texcoord_y] = UnpackTexcoord(rc.texture_enable ? Truncate16(FifoPop()) : 0);
+      const u16 texcoord = rc.texture_enable ? Truncate16(FifoPop()) : 0;
+      const auto [texcoord_x, texcoord_y] = UnpackTexcoord(texcoord);
       u32 orig_tex_left = ZeroExtend16(texcoord_x);
       u32 orig_tex_top = ZeroExtend16(texcoord_y);
       u32 rectangle_width;
@@ -2568,8 +2639,20 @@ void GPU_HW::LoadVertices()
         break;
       }
 
+      if (m_frame_gen_mode == FrameGenMode::Record)
+      {
+        FrameGen::Primitive& prim = RecordFrameGenPrimitive(std::span<const u64>(&maddr_and_pos, 1));
+        prim.SetTexture(rc.bits >> 24, rc.texture_enable ? texpage : 0u,
+                        ZeroExtend64(texcoord) | (ZeroExtend64(rectangle_width) << 32) |
+                          (ZeroExtend64(rectangle_height) << 48));
+        prim.color[0] = rc.color_for_first_vertex;
+        prim.v[0] = FrameGen::Vertex{static_cast<float>(pos_x - m_drawing_offset.x),
+                                     static_cast<float>(pos_y - m_drawing_offset.y), 1.0f};
+      }
+
       const GSVector4i rect =
-        GSVector4i(pos_x, pos_y, pos_x + static_cast<s32>(rectangle_width), pos_y + static_cast<s32>(rectangle_height));
+        GSVector4i(pos_x, pos_y, pos_x + static_cast<s32>(rectangle_width), pos_y + static_cast<s32>(rectangle_height))
+          .add32(GSVector4i(0, 0, BoolToUInt32(pos_x_fraction > 0.0f), BoolToUInt32(pos_y_fraction > 0.0f)));
       const GSVector4i clamped_rect = m_clamped_drawing_area.rintersect(rect);
       if (clamped_rect.rempty()) [[unlikely]]
       {
@@ -2588,7 +2671,7 @@ void GPU_HW::LoadVertices()
       for (u32 y_offset = 0; y_offset < rectangle_height;)
       {
         const s32 quad_height = std::min(rectangle_height - y_offset, TEXTURE_PAGE_WIDTH - tex_top);
-        const float quad_start_y = static_cast<float>(pos_y + static_cast<s32>(y_offset));
+        const float quad_start_y = static_cast<float>(pos_y + static_cast<s32>(y_offset)) + pos_y_fraction;
         const float quad_end_y = quad_start_y + static_cast<float>(quad_height);
         const u32 tex_bottom = tex_top + quad_height;
 
@@ -2596,7 +2679,7 @@ void GPU_HW::LoadVertices()
         for (u32 x_offset = 0; x_offset < rectangle_width;)
         {
           const s32 quad_width = std::min(rectangle_width - x_offset, TEXTURE_PAGE_HEIGHT - tex_left);
-          const float quad_start_x = static_cast<float>(pos_x + static_cast<s32>(x_offset));
+          const float quad_start_x = static_cast<float>(pos_x + static_cast<s32>(x_offset)) + pos_x_fraction;
           const float quad_end_x = quad_start_x + static_cast<float>(quad_width);
           const u32 tex_right = tex_left + quad_width;
           const u32 uv_limits = BatchVertex::PackUVLimits(tex_left, tex_right - 1, tex_top, tex_bottom - 1);
@@ -2667,26 +2750,34 @@ void GPU_HW::LoadVertices()
         DebugAssert(m_batch_vertex_space >= 4 && m_batch_index_space >= 6);
 
         u32 start_color, end_color;
-        GPUVertexPosition start_pos, end_pos;
+        u64 maddr_and_start_pos, maddr_and_end_pos;
         if (rc.shading_enable)
         {
           start_color = rc.color_for_first_vertex;
-          start_pos.bits = FifoPop();
+          maddr_and_start_pos = m_fifo.Pop();
           end_color = FifoPop() & UINT32_C(0x00FFFFFF);
-          end_pos.bits = FifoPop();
+          maddr_and_end_pos = m_fifo.Pop();
         }
         else
         {
           start_color = end_color = rc.color_for_first_vertex;
-          start_pos.bits = FifoPop();
-          end_pos.bits = FifoPop();
+          maddr_and_start_pos = m_fifo.Pop();
+          maddr_and_end_pos = m_fifo.Pop();
         }
+        const GPUVertexPosition start_pos{Truncate32(maddr_and_start_pos)};
+        const GPUVertexPosition end_pos{Truncate32(maddr_and_end_pos)};
 
         const GSVector4i vstart_pos = GSVector4i(start_pos.x + m_drawing_offset.x, start_pos.y + m_drawing_offset.y);
         const GSVector4i vend_pos = GSVector4i(end_pos.x + m_drawing_offset.x, end_pos.y + m_drawing_offset.y);
         const GSVector4i bounds = vstart_pos.xyxy(vend_pos);
-        const GSVector4i rect =
+        GSVector4 draw_bounds = GSVector4(bounds);
+        GSVector4i rect =
           vstart_pos.min_i32(vend_pos).xyxy(vstart_pos.max_i32(vend_pos)).add32(GSVector4i::cxpr(0, 0, 1, 1));
+        if (m_frame_gen_mode != FrameGenMode::Disabled)
+        {
+          ProcessFrameGenLine(rc, 0, maddr_and_start_pos, maddr_and_end_pos, &start_color, &end_color, &draw_bounds,
+                              &rect);
+        }
         const GSVector4i clamped_rect = rect.rintersect(m_clamped_drawing_area);
 
         if (rect.width() > MAX_PRIMITIVE_WIDTH || rect.height() > MAX_PRIMITIVE_HEIGHT || clamped_rect.rempty())
@@ -2699,7 +2790,7 @@ void GPU_HW::LoadVertices()
         AddDrawLineTicks(clamped_rect, rc.shading_enable);
 
         // TODO: Should we do a PGXP lookup here? Most lines are 2D.
-        DrawLine(GSVector4(bounds), start_color, end_color, depth);
+        DrawLine(draw_bounds, start_color, end_color, depth);
 
         if (m_sw_renderer)
         {
@@ -2723,6 +2814,7 @@ void GPU_HW::LoadVertices()
         u32 buffer_pos = 0;
         const GPUVertexPosition start_vp{m_blit_buffer[buffer_pos++]};
         GSVector4i start_pos = GSVector4i(start_vp.x + m_drawing_offset.x, start_vp.y + m_drawing_offset.y);
+        u64 maddr_and_prev_pos = (ZeroExtend64(GetFrameGenPolyLineAddress(0)) << 32) | start_vp.bits;
         u32 start_color = rc.color_for_first_vertex;
 
         GPUBackendDrawLineCommand* cmd;
@@ -2744,8 +2836,17 @@ void GPU_HW::LoadVertices()
           const GPUVertexPosition vp{m_blit_buffer[buffer_pos++]};
           const GSVector4i end_pos = GSVector4i(m_drawing_offset.x + vp.x, m_drawing_offset.y + vp.y);
           const GSVector4i bounds = start_pos.xyxy(end_pos);
-          const GSVector4i rect =
+          GSVector4 draw_bounds = GSVector4(bounds);
+          GSVector4i rect =
             start_pos.min_i32(end_pos).xyxy(start_pos.max_i32(end_pos)).add32(GSVector4i::cxpr(0, 0, 1, 1));
+          u32 draw_start_color = start_color;
+          u32 draw_end_color = end_color;
+          if (m_frame_gen_mode != FrameGenMode::Disabled)
+          {
+            const u64 maddr_and_pos = (ZeroExtend64(GetFrameGenPolyLineAddress(buffer_pos - 1)) << 32) | vp.bits;
+            ProcessFrameGenLine(rc, i, std::exchange(maddr_and_prev_pos, maddr_and_pos), maddr_and_pos,
+                                &draw_start_color, &draw_end_color, &draw_bounds, &rect);
+          }
           const GSVector4i clamped_rect = rect.rintersect(m_clamped_drawing_area);
           if (rect.width() > MAX_PRIMITIVE_WIDTH || rect.height() > MAX_PRIMITIVE_HEIGHT || clamped_rect.rempty())
           {
@@ -2757,7 +2858,7 @@ void GPU_HW::LoadVertices()
             AddDrawLineTicks(clamped_rect, rc.shading_enable);
 
             // TODO: Should we do a PGXP lookup here? Most lines are 2D.
-            DrawLine(GSVector4(bounds), start_color, end_color, depth);
+            DrawLine(draw_bounds, draw_start_color, draw_end_color, depth);
           }
 
           start_pos = end_pos;
@@ -3782,6 +3883,286 @@ void GPU_HW::OnBufferSwapped()
 {
   GL_INS("OnBufferSwapped()");
   m_depth_was_copied = false;
+}
+
+bool GPU_HW::SupportsFrameGeneration() const
+{
+  return true;
+}
+
+GPU_HW::FrameGenRenderState GPU_HW::GetFrameGenRenderState() const
+{
+  return FrameGenRenderState{
+    .batch = m_batch,
+    .batch_ubo_data = m_batch_ubo_data,
+    .vram_dirty_draw_rect = m_vram_dirty_draw_rect,
+    .vram_dirty_write_rect = m_vram_dirty_write_rect,
+    .current_uv_rect = m_current_uv_rect,
+    .current_texture_page_offset = {m_current_texture_page_offset[0], m_current_texture_page_offset[1]},
+    .current_depth = m_current_depth,
+    .last_depth_z = m_last_depth_z,
+    .texpage_dirty = m_texpage_dirty,
+    .compute_uv_range = m_compute_uv_range,
+    .depth_was_copied = m_depth_was_copied,
+    .texture_window_active = m_texture_window_active};
+}
+
+void GPU_HW::SetFrameGenRenderState(const FrameGenRenderState& state)
+{
+  m_batch = state.batch;
+  m_batch_ubo_data = state.batch_ubo_data;
+  m_batch_ubo_dirty = true;
+  m_vram_dirty_draw_rect = state.vram_dirty_draw_rect;
+  m_vram_dirty_write_rect = state.vram_dirty_write_rect;
+  m_current_uv_rect = state.current_uv_rect;
+  std::copy(std::begin(state.current_texture_page_offset), std::end(state.current_texture_page_offset),
+            std::begin(m_current_texture_page_offset));
+  m_current_depth = state.current_depth;
+  m_last_depth_z = state.last_depth_z;
+  m_texpage_dirty = state.texpage_dirty;
+  m_compute_uv_range = state.compute_uv_range;
+  m_depth_was_copied = state.depth_was_copied;
+  m_texture_window_active = state.texture_window_active;
+}
+
+bool GPU_HW::CreateFrameGenTextures()
+{
+  const auto create = [](std::unique_ptr<GPUTexture>& texture, const std::unique_ptr<GPUTexture>& like) {
+    if (!texture && like)
+    {
+      texture = g_gpu_device->FetchTexture(like->GetWidth(), like->GetHeight(), 1, 1, like->GetSamples(),
+                                           like->GetType(), like->GetFormat());
+    }
+    return (static_cast<bool>(texture) || !like);
+  };
+
+  FrameGenTextures& ft = m_frame_gen_textures;
+  return (create(ft.vram_texture, m_vram_texture) && create(ft.vram_depth_texture, m_vram_depth_texture) &&
+          create(ft.vram_depth_copy_texture, m_vram_depth_copy_texture) &&
+          create(ft.vram_read_texture, m_vram_read_texture));
+}
+
+void GPU_HW::SwapFrameGenTextures()
+{
+  FrameGenTextures& ft = m_frame_gen_textures;
+  std::swap(ft.vram_texture, m_vram_texture);
+  std::swap(ft.vram_depth_texture, m_vram_depth_texture);
+  std::swap(ft.vram_depth_copy_texture, m_vram_depth_copy_texture);
+  std::swap(ft.vram_read_texture, m_vram_read_texture);
+  std::swap(ft.vram_extract_texture, m_vram_extract_texture);
+  std::swap(ft.vram_extract_depth_texture, m_vram_extract_depth_texture);
+  std::swap(ft.downsample_texture, m_downsample_texture);
+}
+
+void GPU_HW::DestroyFrameGenResources()
+{
+  GPU::DestroyFrameGenResources();
+
+  FrameGenTextures& ft = m_frame_gen_textures;
+  g_gpu_device->RecycleTexture(std::move(ft.vram_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.vram_depth_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.vram_depth_copy_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.vram_read_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.vram_extract_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.vram_extract_depth_texture));
+  g_gpu_device->RecycleTexture(std::move(ft.downsample_texture));
+  for (FrameGenStart& start : m_frame_gen_start)
+  {
+    start.has_vram = false;
+    g_gpu_device->RecycleTexture(std::move(start.vram_texture));
+  }
+}
+
+bool GPU_HW::SaveFrameGenStart(u32 slot, bool save_vram)
+{
+  FlushRender();
+
+  FrameGenStart& start = m_frame_gen_start[slot];
+  SaveFrameGenRegisters(&start.regs);
+  start.has_vram = false;
+  if (!save_vram)
+    return true;
+
+  if (!start.vram_texture)
+  {
+    start.vram_texture =
+      g_gpu_device->FetchTexture(m_vram_texture->GetWidth(), m_vram_texture->GetHeight(), 1, 1,
+                                 m_vram_texture->GetSamples(), m_vram_texture->GetType(), m_vram_texture->GetFormat());
+    if (!start.vram_texture)
+    {
+      ERROR_LOG("Failed to allocate VRAM copy for frame generation");
+      return false;
+    }
+
+    GL_OBJECT_NAME(start.vram_texture, "Frame Generation VRAM Copy");
+  }
+
+  GL_SCOPE("SaveFrameGenStart()");
+  DeactivateROV();
+  g_gpu_device->CopyTextureRegion(start.vram_texture.get(), 0, 0, 0, 0, m_vram_texture.get(), 0, 0, 0, 0,
+                                  m_vram_texture->GetWidth(), m_vram_texture->GetHeight());
+  start.has_vram = true;
+  return true;
+}
+
+bool GPU_HW::DrawFrameGenList(const FrameGen::List& list, u32 slot, float t, bool keep_start)
+{
+  FrameGenStart& start = m_frame_gen_start[slot];
+  if (!start.has_vram)
+    return false;
+
+  GL_SCOPE_FMT("DrawFrameGenList({})", t);
+  FlushRender();
+  DeactivateROV();
+
+  if (!keep_start)
+  {
+    // Nobody is going to need this again, so there's no need to make a copy of it.
+    std::swap(m_frame_gen_textures.vram_texture, start.vram_texture);
+    start.has_vram = false;
+  }
+  if (!CreateFrameGenTextures())
+  {
+    ERROR_LOG("Failed to allocate textures for frame generation");
+    return false;
+  }
+  if (keep_start)
+  {
+    g_gpu_device->CopyTextureRegion(m_frame_gen_textures.vram_texture.get(), 0, 0, 0, 0, start.vram_texture.get(), 0, 0,
+                                    0, 0, start.vram_texture->GetWidth(), start.vram_texture->GetHeight());
+  }
+
+  // Put the current frame aside.
+  FrameGenDisplay current_display;
+  GetFrameGenDisplay(&current_display);
+  const FrameGenRenderState current_state = GetFrameGenRenderState();
+  SaveFrameGenRegisters(&m_frame_gen_saved_registers);
+  std::unique_ptr<GPU_SW_Backend> sw_renderer = std::move(m_sw_renderer);
+  SwapFrameGenTextures();
+
+  // Everything has to be read back from the start state, this is the same as after loading a save state.
+  LoadFrameGenRegisters(start.regs);
+  SetClampedDrawingArea();
+  m_batch = {};
+  m_batch_ubo_data = {};
+  m_texpage_dirty = 0;
+  m_depth_was_copied = false;
+  ClearVRAMDirtyRectangle();
+  SetFullVRAMDirtyRectangle();
+  RestoreDeviceContext();
+  if (m_pgxp_depth_buffer)
+    ClearDepthBuffer();
+  ResetBatchVertexDepth();
+
+  ReplayFrameGenList(list, t);
+
+  // Show the part of VRAM which the game has switched to.
+  SetFrameGenDisplay(current_display);
+  UpdateDisplay();
+  GetFrameGenDisplay(&m_frame_gen_image);
+
+  // Continue with the current frame.
+  DeactivateROV();
+  SwapFrameGenTextures();
+  m_sw_renderer = std::move(sw_renderer);
+  LoadFrameGenRegisters(m_frame_gen_saved_registers);
+  SetFrameGenRenderState(current_state);
+  SetFrameGenDisplay(current_display);
+  RestoreDeviceContext();
+  return true;
+}
+
+void GPU_HW::ProcessFrameGenLine(GPURenderCommand rc, u32 index, u64 maddr_and_start_pos, u64 maddr_and_end_pos,
+                                 u32* start_color, u32* end_color, GSVector4* bounds, GSVector4i* rect)
+{
+  if (m_frame_gen_mode == FrameGenMode::Record)
+  {
+    const GPUVertexPosition start_pos{Truncate32(maddr_and_start_pos)};
+    const GPUVertexPosition end_pos{Truncate32(maddr_and_end_pos)};
+    FrameGen::Primitive& prim = RecordFrameGenPrimitive(std::array<u64, 2>{maddr_and_start_pos, maddr_and_end_pos});
+    prim.SetTexture(rc.bits >> 24, 0, std::min(index, 2u));
+    prim.culled = BoolToUInt8(rect->width() > MAX_PRIMITIVE_WIDTH || rect->height() > MAX_PRIMITIVE_HEIGHT);
+    prim.color[0] = *start_color;
+    prim.color[1] = *end_color;
+    prim.v[0] = FrameGen::Vertex{static_cast<float>(start_pos.x), static_cast<float>(start_pos.y), 1.0f};
+    prim.v[1] = FrameGen::Vertex{static_cast<float>(end_pos.x), static_cast<float>(end_pos.y), 1.0f};
+  }
+  else if (const FrameGen::Primitive* const replay_prim = GetFrameGenReplayPrimitive())
+  {
+    const FrameGen::Vertex start = replay_prim->GetVertex(0, m_frame_gen_time);
+    const FrameGen::Vertex end = replay_prim->GetVertex(1, m_frame_gen_time);
+    const float offset_x = static_cast<float>(m_drawing_offset.x);
+    const float offset_y = static_cast<float>(m_drawing_offset.y);
+    const float scale = static_cast<float>(m_resolution_scale);
+    const float start_x = SnapToPixels(start.x, scale) + offset_x;
+    const float start_y = SnapToPixels(start.y, scale) + offset_y;
+    const float end_x = SnapToPixels(end.x, scale) + offset_x;
+    const float end_y = SnapToPixels(end.y, scale) + offset_y;
+    *start_color = replay_prim->GetColor(0, m_frame_gen_time);
+    *end_color = replay_prim->GetColor(1, m_frame_gen_time);
+    *bounds = GSVector4(start_x, start_y, end_x, end_y);
+    if (replay_prim->culled)
+    {
+      *rect = GSVector4i::zero();
+    }
+    else
+    {
+      *rect = GSVector4i(static_cast<s32>(std::floor(std::min(start_x, end_x))),
+                         static_cast<s32>(std::floor(std::min(start_y, end_y))),
+                         static_cast<s32>(std::ceil(std::max(start_x, end_x))) + 1,
+                         static_cast<s32>(std::ceil(std::max(start_y, end_y))) + 1);
+    }
+  }
+}
+
+u32 GPU_HW::GetFrameGenPolyLineAddress(u32 buffer_pos) const
+{
+  if (m_frame_gen_mode != FrameGenMode::Record)
+    return 0;
+
+  // These have been moved to a different buffer, so look at the recorded words. The last one is the terminator.
+  const std::vector<u64>& words = m_frame_gen_list->GetWords();
+  const size_t distance = m_fifo.GetSize() + 1 + m_blit_buffer.size() - buffer_pos;
+  const u64 word = (distance <= words.size()) ? words[words.size() - distance] : 0;
+  return (Truncate32(word) == m_blit_buffer[buffer_pos]) ? Truncate32(word >> 32) : 0;
+}
+
+FrameGen::Primitive& GPU_HW::RecordFrameGenPrimitive(std::span<const u64> maddrs_and_positions)
+{
+  const u32 pending_words = m_fifo.GetSize();
+  const size_t num_words = m_frame_gen_list->GetWords().size();
+  FrameGen::Primitive& prim = m_frame_gen_list->AddPrimitive(Truncate32(maddrs_and_positions[0] >> 32),
+                                                             static_cast<u32>(maddrs_and_positions.size()));
+  for (size_t i = 0; i < maddrs_and_positions.size(); i++)
+  {
+    const u32 address = Truncate32(maddrs_and_positions[i] >> 32);
+    prim.position[i] = Truncate32(maddrs_and_positions[i]);
+    prim.origin[i] = (address != 0) ? CPU::DataFlow::RequestOrigin(address) : 0;
+  }
+  prim.environment = m_frame_gen_list->AddEnvironment(
+    FrameGen::Environment{static_cast<s32>(m_drawing_area.left) - m_drawing_offset.x,
+                          static_cast<s32>(m_drawing_area.top) - m_drawing_offset.y,
+                          static_cast<s32>(m_drawing_area.right) + 1 - m_drawing_offset.x,
+                          static_cast<s32>(m_drawing_area.bottom) + 1 - m_drawing_offset.y});
+  prim.draw_mode = m_draw_mode.mode_reg.bits;
+  prim.texture_window = m_draw_mode.texture_window_value;
+  prim.end_word = (num_words > pending_words) ? static_cast<u32>(num_words - pending_words) : 0;
+  return prim;
+}
+
+const FrameGen::Primitive* GPU_HW::GetFrameGenReplayPrimitive()
+{
+  if (m_frame_gen_replay_addition)
+    return m_frame_gen_replay_addition;
+
+  if (m_frame_gen_mode != FrameGenMode::Replay ||
+      m_frame_gen_replay_index >= m_frame_gen_replay_list->GetPrimitives().size())
+  {
+    DebugAssert(m_frame_gen_mode != FrameGenMode::Replay);
+    return nullptr;
+  }
+
+  return &m_frame_gen_replay_list->GetPrimitives()[m_frame_gen_replay_index++];
 }
 
 void GPU_HW::DownsampleFramebuffer()

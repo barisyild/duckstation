@@ -5,6 +5,7 @@
 #include "bus.h"
 #include "cpu_code_cache_private.h"
 #include "cpu_core_private.h"
+#include "cpu_data_flow.h"
 #include "cpu_disasm.h"
 #include "cpu_pgxp.h"
 #include "cpu_recompiler_thunks.h"
@@ -1980,6 +1981,8 @@ void CPU::DispatchInterrupt()
   {
     StallUntilGTEComplete();
     GTE::ExecuteInstruction(g_state.next_instruction.bits);
+    if (DataFlow::IsEnabled())
+      DataFlow::ExecuteInstruction(g_state.next_instruction, g_state.pc);
   }
 
   // Interrupt raising occurs before the start of the instruction.
@@ -2356,6 +2359,11 @@ template<PGXPMode pgxp_mode, bool debug>
 
       // execute the instruction we previously fetched
       ExecuteInstruction<pgxp_mode, debug>();
+      if constexpr (pgxp_mode != PGXPMode::Disabled)
+      {
+        if (DataFlow::IsEnabled())
+          DataFlow::ExecuteInstruction(g_state.current_instruction, g_state.current_instruction_pc);
+      }
 
       // next load delay
       UpdateLoadDelay();
@@ -2455,6 +2463,11 @@ void CPU::CodeCache::InterpretCachedBlock(const Block* block)
 
     // execute the instruction we previously fetched
     ExecuteInstruction<pgxp_mode, false>();
+    if constexpr (pgxp_mode != PGXPMode::Disabled)
+    {
+      if (DataFlow::IsEnabled())
+        DataFlow::ExecuteInstruction(g_state.current_instruction, g_state.current_instruction_pc);
+    }
 
     // next load delay
     UpdateLoadDelay();
@@ -2511,6 +2524,11 @@ void CPU::CodeCache::InterpretUncachedBlock()
 
     // execute the instruction we previously fetched
     ExecuteInstruction<pgxp_mode, false>();
+    if constexpr (pgxp_mode != PGXPMode::Disabled)
+    {
+      if (DataFlow::IsEnabled())
+        DataFlow::ExecuteInstruction(g_state.current_instruction, g_state.current_instruction_pc);
+    }
 
     // next load delay
     UpdateLoadDelay();

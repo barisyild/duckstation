@@ -137,6 +137,7 @@ struct Settings
   GPUTextureFilter gpu_sprite_texture_filter = DEFAULT_GPU_TEXTURE_FILTER;
   GPULineDetectMode gpu_line_detect_mode = DEFAULT_GPU_LINE_DETECT_MODE;
   GPUDownsampleMode gpu_downsample_mode = DEFAULT_GPU_DOWNSAMPLE_MODE;
+  GPUFrameGenerationMode gpu_frame_generation_mode = DEFAULT_GPU_FRAME_GENERATION_MODE;
   u8 gpu_downsample_scale = 1;
   GPUWireframeMode gpu_wireframe_mode = DEFAULT_GPU_WIREFRAME_MODE;
   DisplayDeinterlacingMode display_deinterlacing_mode = DEFAULT_DISPLAY_DEINTERLACING_MODE;
@@ -287,6 +288,12 @@ struct Settings
   ALWAYS_INLINE bool IsUsingAccurateBlending() const { return (gpu_accurate_blending && !gpu_true_color); }
   ALWAYS_INLINE bool IsRunaheadEnabled() const { return (runahead_frames > 0); }
 
+  /// Frame generation relies on the precise vertices from PGXP, and is therefore suspended while PGXP is toggled off.
+  ALWAYS_INLINE bool IsFrameGenerationEnabled() const
+  {
+    return (gpu_frame_generation_mode != GPUFrameGenerationMode::Disabled && gpu_pgxp_enable);
+  }
+
   ALWAYS_INLINE PGXPMode GetPGXPMode()
   {
     return gpu_pgxp_enable ? (gpu_pgxp_cpu ? PGXPMode::CPU : PGXPMode::Memory) : PGXPMode::Disabled;
@@ -406,6 +413,10 @@ struct Settings
   static const char* GetDownsampleModeName(GPUDownsampleMode mode);
   static const char* GetDownsampleModeDisplayName(GPUDownsampleMode mode);
 
+  static std::optional<GPUFrameGenerationMode> ParseFrameGenerationModeName(const char* str);
+  static const char* GetFrameGenerationModeName(GPUFrameGenerationMode mode);
+  static const char* GetFrameGenerationModeDisplayName(GPUFrameGenerationMode mode);
+
   static std::optional<GPUWireframeMode> ParseGPUWireframeMode(const char* str);
   static const char* GetGPUWireframeModeName(GPUWireframeMode mode);
   static const char* GetGPUWireframeModeDisplayName(GPUWireframeMode mode);
@@ -467,6 +478,7 @@ struct Settings
   static constexpr GPUTextureFilter DEFAULT_GPU_TEXTURE_FILTER = GPUTextureFilter::Nearest;
   static constexpr GPULineDetectMode DEFAULT_GPU_LINE_DETECT_MODE = GPULineDetectMode::Disabled;
   static constexpr GPUDownsampleMode DEFAULT_GPU_DOWNSAMPLE_MODE = GPUDownsampleMode::Disabled;
+  static constexpr GPUFrameGenerationMode DEFAULT_GPU_FRAME_GENERATION_MODE = GPUFrameGenerationMode::Disabled;
   static constexpr GPUWireframeMode DEFAULT_GPU_WIREFRAME_MODE = GPUWireframeMode::Disabled;
   static constexpr ConsoleRegion DEFAULT_CONSOLE_REGION = ConsoleRegion::Auto;
   static constexpr float DEFAULT_GPU_PGXP_DEPTH_THRESHOLD = 300.0f;

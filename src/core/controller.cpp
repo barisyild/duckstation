@@ -52,6 +52,11 @@ bool Controller::DoState(StateWrapper& sw, bool apply_input_state)
   return !sw.HasError();
 }
 
+bool Controller::DoTransferState(StateWrapper& sw)
+{
+  return !sw.HasError();
+}
+
 void Controller::ResetTransferState()
 {
 }

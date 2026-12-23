@@ -23,7 +23,9 @@
 #include "common/log.h"
 #include "common/path.h"
 
+#include <cstring>
 #include <memory>
+#include <vector>
 
 Log_SetChannel(SPU);
 
@@ -357,6 +359,7 @@ static void UpdateTransferEvent();
 static void UpdateDMARequest();
 
 static void CreateOutputStream();
+static void WriteToMediaCapture(const s16* frames, u32 num_frames);
 
 namespace {
 struct SPUState
@@ -417,6 +420,8 @@ struct SPUState
   s16 last_reverb_input[2];
   s32 last_reverb_output[2];
   bool audio_output_muted = false;
+  bool audio_output_deferred = false;
+  std::vector<s16> deferred_audio;
 
 #ifdef SPU_DUMP_ALL_VOICES
   // +1 for reverb output
@@ -1623,6 +1628,59 @@ void SPU::SetAudioOutputMuted(bool muted)
   s_state.audio_output_muted = muted;
 }
 
+void SPU::SetAudioOutputDeferred(bool deferred)
+{
+  if (!deferred)
+    FlushDeferredAudio(GetDeferredAudioFrames());
+
+  s_state.audio_output_deferred = deferred;
+}
+
+u32 SPU::GetDeferredAudioFrames()
+{
+  return static_cast<u32>(s_state.deferred_audio.size() / 2);
+}
+
+void SPU::FlushDeferredAudio(u32 num_frames)
+{
+  DebugAssert(num_frames <= GetDeferredAudioFrames());
+  if (num_frames == 0)
+    return;
+
+  const s16* frames = s_state.deferred_audio.data();
+  for (u32 remaining = num_frames; remaining > 0;)
+  {
+    s16* output;
+    u32 space = remaining;
+    s_state.audio_stream->BeginWrite(&output, &space);
+
+    const u32 count = std::min(remaining, space);
+    std::memcpy(output, frames, sizeof(s16) * 2 * count);
+    WriteToMediaCapture(output, count);
+    s_state.audio_stream->EndWrite(count);
+    frames += count * 2;
+    remaining -= count;
+  }
+
+  s_state.deferred_audio.erase(s_state.deferred_audio.begin(), s_state.deferred_audio.begin() + num_frames * 2);
+}
+
+void SPU::DiscardDeferredAudio()
+{
+  s_state.deferred_audio.clear();
+}
+
+void SPU::WriteToMediaCapture(const s16* frames, u32 num_frames)
+{
+#ifndef __ANDROID__
+  if (MediaCapture* cap = System::GetMediaCapture()) [[unlikely]]
+  {
+    if (!cap->DeliverAudioFrames(frames, num_frames))
+      System::StopMediaCapture();
+  }
+#endif
+}
+
 AudioStream* SPU::GetOutputStream()
 {
   return s_state.audio_stream.get();
@@ -2349,7 +2407,16 @@ void SPU::Execute(void* param, TickCount ticks, TickCount ticks_late)
   {
     s16* output_frame_start;
     u32 output_frame_space = remaining_frames;
-    output_stream->BeginWrite(&output_frame_start, &output_frame_space);
+    if (s_state.audio_output_deferred) [[unlikely]]
+    {
+      const size_t pos = s_state.deferred_audio.size();
+      s_state.deferred_audio.resize(pos + output_frame_space * 2);
+      output_frame_start = &s_state.deferred_audio[pos];
+    }
+    else
+    {
+      output_stream->BeginWrite(&output_frame_start, &output_frame_space);
+    }
 
     s16* output_frame = output_frame_start;
     const u32 frames_in_this_batch = std::min(remaining_frames, output_frame_space);
@@ -2450,15 +2517,11 @@ void SPU::Execute(void* param, TickCount ticks, TickCount ticks_late)
       }
     }
 
-#ifndef __ANDROID__
-    if (MediaCapture* cap = System::GetMediaCapture()) [[unlikely]]
+    if (!s_state.audio_output_deferred) [[likely]]
     {
-      if (!cap->DeliverAudioFrames(output_frame_start, frames_in_this_batch))
-        System::StopMediaCapture();
+      WriteToMediaCapture(output_frame_start, frames_in_this_batch);
+      output_stream->EndWrite(frames_in_this_batch);
     }
-#endif
-
-    output_stream->EndWrite(frames_in_this_batch);
     remaining_frames -= frames_in_this_batch;
   }
 }

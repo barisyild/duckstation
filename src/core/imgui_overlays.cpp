@@ -256,7 +256,11 @@ void ImGuiManager::DrawPerformanceOverlay(float& position_y, float scale, float 
   {
     const float speed = System::GetEmulationSpeed();
     if (g_settings.display_show_fps)
+    {
       text.append_format("G: {:.2f} | V: {:.2f}", System::GetFPS(), System::GetVPS());
+      if (g_settings.IsFrameGenerationEnabled())
+        text.append_format(" | FG: {:.2f}", System::GetPresentedFPS());
+    }
     if (g_settings.display_show_speed)
     {
       text.append_format("{}{}%", text.empty() ? "" : " | ", static_cast<u32>(std::round(speed)));
@@ -416,6 +420,11 @@ void ImGuiManager::DrawEnhancementsOverlay()
     text.append_format(" RW={}/{}", g_settings.rewind_save_frequency, g_settings.rewind_save_slots);
   if (g_settings.IsRunaheadEnabled())
     text.append_format(" RA={}", g_settings.runahead_frames);
+  if (g_settings.IsFrameGenerationEnabled())
+  {
+    text.append_format(" FG={}x",
+                       (g_settings.gpu_frame_generation_mode == GPUFrameGenerationMode::DoubleRefreshRate) ? 2 : 1);
+  }
 
   if (g_settings.cpu_overclock_active)
     text.append_format(" CPU={}%", g_settings.GetCPUOverclockPercent());

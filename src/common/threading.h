@@ -53,6 +53,10 @@ public:
   /// Obviously, only works up to 64 processors.
   bool SetAffinity(u64 processor_mask) const;
 
+  /// Tells the scheduler that the thread has something to do at regular intervals, so that it gets woken up on time.
+  /// Only has an effect on macOS, where sleeping can take several milliseconds longer otherwise. Times are nanoseconds.
+  bool SetTimeConstraints(bool enabled, u64 period, u64 typical_time, u64 maximum_time) const;
+
 protected:
   void* m_native_handle = nullptr;
 

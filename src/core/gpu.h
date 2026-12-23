@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: (GPL-3.0 OR CC-BY-NC-ND-4.0)
 
 #pragma once
+#include "frame_gen.h"
 #include "gpu_types.h"
 #include "timers.h"
 #include "timing_event.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -122,7 +124,10 @@ public:
   }
   ALWAYS_INLINE void DMAWrite(u32 address, u32 value)
   {
-    m_fifo.Push((ZeroExtend64(address) << 32) | ZeroExtend64(value));
+    const u64 maddr_and_value = (ZeroExtend64(address) << 32) | ZeroExtend64(value);
+    m_fifo.Push(maddr_and_value);
+    if (m_frame_gen_mode == FrameGenMode::Record)
+      m_frame_gen_list->AddWord(maddr_and_value);
   }
   void EndDMAWrite();
 
@@ -239,6 +244,37 @@ public:
 
   /// Reads the CLUT from the specified coordinates, accounting for wrap-around.
   static void ReadCLUT(u16* dest, GPUTexturePaletteReg reg, bool clut_is_8bit);
+
+  // Frame generation. Everything that is drawn during a game frame gets recorded, and can be drawn again later, with
+  // the geometry anywhere between the positions of two game frames. See frame_gen.h.
+  /// Returns true if the renderer can draw recorded frames.
+  virtual bool SupportsFrameGeneration() const;
+
+  /// Returns true if frames can be recorded in the current display mode.
+  bool CanGenerateFrames() const;
+
+  /// Starts recording to the specified list, or stops when it is null.
+  void SetFrameGenRecordList(FrameGen::List* list);
+
+  /// Finishes the list which is currently being recorded, the game has just switched to the image that it describes.
+  void FinishFrameGenList();
+
+  /// Remembers registers and VRAM, so that whatever is drawn from now on can be drawn again. There are two slots.
+  virtual bool SaveFrameGenStart(u32 slot, bool save_vram);
+
+  /// Draws a recorded frame from the start state in the slot. t is the position between the previous frame (0) and this
+  /// one (1). If keep_start is not set, the start state can't be used again.
+  virtual bool DrawFrameGenList(const FrameGen::List& list, u32 slot, float t, bool keep_start);
+
+  /// Frees everything that is needed for frame generation, except for the lists.
+  virtual void DestroyFrameGenResources();
+
+  /// Makes a copy of the current display.
+  bool CaptureDisplay(u32 index);
+
+  /// Shows a captured image (or the last generated one) instead of the current display until EndFrameGenShow().
+  void BeginFrameGenShow(std::optional<u32> capture_index);
+  void EndFrameGenShow();
 
 protected:
   TickCount CRTCTicksToSystemTicks(TickCount crtc_ticks, TickCount fractional_ticks) const;
@@ -679,6 +715,74 @@ protected:
 
   Counters m_counters = {};
   Stats m_stats = {};
+
+  enum class FrameGenMode : u8
+  {
+    Disabled,
+    Record, ///< The game is drawing, note down what it does.
+    Replay, ///< Drawing a recorded frame.
+  };
+
+  /// Everything except for VRAM which influences what gets drawn.
+  struct FrameGenRegisters
+  {
+    u32 GPUSTAT_bits;
+    DrawMode draw_mode;
+    GPUDrawingArea drawing_area;
+    GPUDrawingOffset drawing_offset;
+    GSVector4i clamped_drawing_area;
+    bool drawing_area_changed;
+    CRTCState crtc_state;
+    BlitterState blitter_state;
+    u32 command_total_words;
+    TickCount pending_command_ticks;
+    u32 GPUREAD_latch;
+    u32 current_clut_reg_bits;
+    bool current_clut_is_8bit;
+    bool set_texture_disable_mask;
+    VRAMTransfer vram_transfer;
+    std::vector<u64> fifo;
+    std::vector<u32> blit_buffer;
+    u32 blit_remaining_words;
+    GPURenderCommand render_command;
+    Counters counters;
+  };
+
+  /// An image which can be shown instead of the current display.
+  struct FrameGenDisplay
+  {
+    GPUTexture* texture = nullptr;
+    GPUTexture* depth_buffer = nullptr;
+    s32 view_x = 0;
+    s32 view_y = 0;
+    s32 view_width = 0;
+    s32 view_height = 0;
+    CRTCState crtc_state = {};
+    u32 GPUSTAT_bits = 0;
+  };
+
+  void SaveFrameGenRegisters(FrameGenRegisters* regs);
+  void LoadFrameGenRegisters(const FrameGenRegisters& regs);
+
+  /// Executes the commands of a list. VRAM and registers must have been set up already.
+  void ReplayFrameGenList(const FrameGen::List& list, float t);
+
+  /// Draws a polygon which does not belong to the list.
+  void ReplayFrameGenAddition(const FrameGen::Addition& addition);
+
+  void GetFrameGenDisplay(FrameGenDisplay* display) const;
+  void SetFrameGenDisplay(const FrameGenDisplay& display);
+
+  FrameGenMode m_frame_gen_mode = FrameGenMode::Disabled;
+  FrameGen::List* m_frame_gen_list = nullptr;
+  const FrameGen::List* m_frame_gen_replay_list = nullptr;
+  const FrameGen::Primitive* m_frame_gen_replay_addition = nullptr;
+  u32 m_frame_gen_replay_index = 0;
+  float m_frame_gen_time = 0.0f;
+  FrameGenDisplay m_frame_gen_image = {};
+  FrameGenDisplay m_frame_gen_saved_display = {};
+  std::array<FrameGenDisplay, FrameGen::MAX_LOOKAHEAD> m_frame_gen_captures = {};
+  std::array<std::unique_ptr<GPUTexture>, FrameGen::MAX_LOOKAHEAD> m_frame_gen_capture_textures;
 
 private:
   bool CompileDisplayPipelines(bool display, bool deinterlace, bool chroma_smoothing);

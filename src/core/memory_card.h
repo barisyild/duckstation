@@ -31,7 +31,7 @@ public:
   void SetFilename(std::string filename) { m_filename = std::move(filename); }
 
   void Reset();
-  bool DoState(StateWrapper& sw);
+  bool DoState(StateWrapper& sw, bool is_rollback = false);
   void CopyState(const MemoryCard* src);
 
   void ResetTransferState();

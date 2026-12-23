@@ -3,6 +3,7 @@
   <ItemGroup>
     <ClCompile Include="system.cpp" />
     <ClCompile Include="cpu_core.cpp" />
+    <ClCompile Include="cpu_data_flow.cpp" />
     <ClCompile Include="cpu_disasm.cpp" />
     <ClCompile Include="bus.cpp" />
     <ClCompile Include="dma.cpp" />
@@ -54,6 +55,7 @@
     <ClCompile Include="pcdrv.cpp" />
     <ClCompile Include="game_list.cpp" />
     <ClCompile Include="imgui_overlays.cpp" />
+    <ClCompile Include="frame_gen.cpp" />
     <ClCompile Include="fullscreen_ui.cpp" />
     <ClCompile Include="achievements.cpp" />
     <ClCompile Include="hotkeys.cpp" />
@@ -74,6 +76,7 @@
     <ClInclude Include="system.h" />
     <ClInclude Include="cpu_core.h" />
     <ClInclude Include="cpu_types.h" />
+    <ClInclude Include="cpu_data_flow.h" />
     <ClInclude Include="cpu_disasm.h" />
     <ClInclude Include="bus.h" />
     <ClInclude Include="dma.h" />
@@ -126,6 +129,7 @@
     <ClInclude Include="pcdrv.h" />
     <ClInclude Include="game_list.h" />
     <ClInclude Include="imgui_overlays.h" />
+    <ClInclude Include="frame_gen.h" />
     <ClInclude Include="fullscreen_ui.h" />
     <ClInclude Include="shader_cache_version.h" />
     <ClInclude Include="gpu_shadergen.h" />

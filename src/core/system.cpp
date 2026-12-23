@@ -10,8 +10,10 @@
 #include "controller.h"
 #include "cpu_code_cache.h"
 #include "cpu_core.h"
+#include "cpu_data_flow.h"
 #include "cpu_pgxp.h"
 #include "dma.h"
+#include "frame_gen.h"
 #include "fullscreen_ui.h"
 #include "game_database.h"
 #include "game_list.h"
@@ -134,6 +136,46 @@ struct MemorySaveState
   size_t state_size;
 #endif
 };
+
+/// A vblank which was emulated before it was due.
+struct FrameGenSlot
+{
+  MemorySaveState state; ///< The machine right after the vblank, for when it has to continue in a different way.
+  FrameGen::List::Position list_position;
+  CPU::DataFlow::Position data_flow_position;
+  GlobalTicks global_tick_counter;
+  u32 gte_completion_tick;
+  u32 num_audio_frames; ///< Number of deferred audio frames which belong to the time before this one.
+  u32 frame_number;
+  u32 internal_frame_number;
+  bool has_state;
+};
+
+struct FrameGenState
+{
+  std::array<FrameGen::List, 3> lists; ///< The last two game frames, and the one which is being drawn.
+  FrameGen::Matcher matcher;
+  std::array<FrameGenSlot, FrameGen::MAX_LOOKAHEAD> slots;
+
+  u32 num_slots;                        ///< Number of vblanks which were emulated ahead of time.
+  u32 num_shown;                        ///< Number of those which have been presented.
+  u32 vblanks_since_swap;               ///< Number of vblanks since the game has switched to a new image.
+  u32 frame_length;                     ///< Number of vblanks for which the previous image was displayed.
+  u32 num_short_frames;                 ///< Number of successive images which were displayed for a single vblank.
+  u32 num_late_images;                  ///< Goes up when images aren't ready in time, and down when they are.
+  Common::Timer::Value suspended_until; ///< Don't try it before this time, because the host is too slow.
+
+  u8 current_list;  ///< Which list is being recorded.
+  u8 current_start; ///< Where the state of the GPU at the start of that list was saved.
+
+  bool recording;
+  bool running_ahead; ///< Host time stands still until the game has finished its next image.
+  bool save_pending;  ///< The last slot needs its state.
+  bool show_pending;  ///< There's nothing left to wait for.
+  bool swapped;       ///< The game has finished the next image, as opposed to giving up on it.
+  bool input_changed;
+  bool has_half_image; ///< An image has to be presented halfway to the next vblank.
+};
 } // namespace
 
 static void CheckCacheLineSize();
@@ -169,10 +211,11 @@ static void ResetThrottler();
 
 /// Throttles the system, i.e. sleeps until it's time to execute the next frame.
 static void Throttle(Common::Timer::Value current_time);
-static void UpdatePerformanceCounters();
+static void UpdatePerformanceCounters(GlobalTicks global_tick_counter);
 static void AccumulatePreFrameSleepTime();
 static void UpdatePreFrameSleepTime();
 static void UpdateDisplayVSync();
+static void UpdateThreadTimeConstraints();
 static void ResetPerformanceCounters();
 
 static bool UpdateGameSettingsLayer();
@@ -192,8 +235,8 @@ static std::string GetMediaPathFromSaveState(const char* path);
 static bool SaveUndoLoadState();
 static void UpdateMemorySaveStateSettings();
 static bool LoadRewindState(u32 skip_saves = 0, bool consume_state = true);
-static bool SaveMemoryState(MemorySaveState* mss);
-static bool LoadMemoryState(const MemorySaveState& mss);
+static bool SaveMemoryState(MemorySaveState* mss, bool is_rollback);
+static bool LoadMemoryState(const MemorySaveState& mss, bool is_rollback);
 static bool LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bool update_display);
 static bool LoadStateBufferFromFile(SaveStateBuffer* buffer, std::FILE* fp, Error* error, bool read_title,
                                     bool read_media_path, bool read_screenshot, bool read_data);
@@ -204,10 +247,14 @@ static bool SaveStateBufferToFile(const SaveStateBuffer& buffer, std::FILE* fp, 
                                   SaveStateCompressionMode compression_mode);
 static u32 CompressAndWriteStateData(std::FILE* fp, std::span<const u8> src, SaveStateCompressionMode method,
                                      u32* header_type, Error* error);
-static bool DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_display, bool is_memory_state);
+static bool DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_display, bool is_memory_state,
+                    bool is_rollback);
 
 static bool IsExecutionInterrupted();
 static void CheckForAndExitExecution();
+
+static void SendFrameToMediaCapture();
+static void ThrottleAndPresentFrame(bool is_generated);
 
 static void SetRewinding(bool enabled);
 static bool SaveRewindState();
@@ -215,6 +262,16 @@ static void DoRewind();
 
 static void SaveRunaheadState();
 static bool DoRunahead();
+
+static bool CanGenerateFrames();
+static bool CanShowHalfFrames();
+static void ResetFrameGen();
+static bool HandleFrameGenVBlank();
+static void StartFrameGen();
+static void ShowFrameGenSlots();
+static void PresentHalfFrame();
+static void CheckFrameGenSpeed();
+[[noreturn]] static void RollBackFrameGen(u32 slot_index, bool swapped);
 
 static void UpdateSessionTime(const std::string& prev_serial);
 
@@ -289,6 +346,7 @@ static float s_maximum_frame_time_accumulator = 0.0f;
 
 static float s_vps = 0.0f;
 static float s_fps = 0.0f;
+static float s_presented_fps = 0.0f;
 static float s_speed = 0.0f;
 static float s_minimum_frame_time = 0.0f;
 static float s_maximum_frame_time = 0.0f;
@@ -308,9 +366,11 @@ static GlobalTicks s_last_global_tick_counter = 0;
 static u64 s_last_cpu_time = 0;
 static u64 s_last_sw_time = 0;
 static u32 s_presents_since_last_update = 0;
+static u32 s_unique_frames_since_last_update = 0;
 static Common::Timer s_fps_timer;
 static Common::Timer s_frame_timer;
 static Threading::ThreadHandle s_cpu_thread_handle;
+static bool s_cpu_thread_has_time_constraints = false;
 
 static std::unique_ptr<CheatList> s_cheat_list;
 static std::unique_ptr<MediaCapture> s_media_capture;
@@ -331,6 +391,8 @@ static std::deque<System::MemorySaveState> s_runahead_states;
 static bool s_runahead_replay_pending = false;
 static u32 s_runahead_frames = 0;
 static u32 s_runahead_replay_frames = 0;
+
+static System::FrameGenState s_frame_gen = {};
 
 // Used to track play time. We use a monotonic timer here, in case of clock changes.
 static u64 s_session_start_time = 0;
@@ -719,6 +781,10 @@ float System::GetFPS()
 float System::GetVPS()
 {
   return s_vps;
+}
+float System::GetPresentedFPS()
+{
+  return s_presented_fps;
 }
 float System::GetEmulationSpeed()
 {
@@ -1853,6 +1919,7 @@ bool System::Initialize(bool force_software_renderer, Error* error)
 
   if (g_settings.gpu_pgxp_enable)
     CPU::PGXP::Initialize();
+  CPU::DataFlow::UpdateEnabled();
 
   // Was startup cancelled? (e.g. shading compilers took too long and the user closed the application)
   if (IsStartupCancelled())
@@ -1863,6 +1930,7 @@ bool System::Initialize(bool force_software_renderer, Error* error)
       Host::ReleaseGPUDevice();
       Host::ReleaseRenderWindow();
     }
+    CPU::DataFlow::Shutdown();
     if (g_settings.gpu_pgxp_enable)
       CPU::PGXP::Shutdown();
     CPU::Shutdown();
@@ -1916,6 +1984,8 @@ void System::DestroySystem()
     PlatformMisc::ResumeScreensaver();
 
   SetTimerResolutionIncreased(false);
+  if (std::exchange(s_cpu_thread_has_time_constraints, false))
+    s_cpu_thread_handle.SetTimeConstraints(false, 0, 0, 0);
 
   s_cpu_thread_usage = {};
 
@@ -1932,6 +2002,7 @@ void System::DestroySystem()
   CDROM::Shutdown();
   g_gpu.reset();
   DMA::Shutdown();
+  CPU::DataFlow::Shutdown();
   CPU::PGXP::Shutdown();
   CPU::CodeCache::Shutdown();
   Bus::Shutdown();
@@ -2032,6 +2103,12 @@ void System::FrameDone()
   if (Achievements::IsActive())
     Achievements::FrameUpdate();
 
+  if (s_frame_gen.recording && HandleFrameGenVBlank())
+  {
+    // it's not time for this one yet, find out what happens next first
+    return;
+  }
+
 #ifdef ENABLE_DISCORD_PRESENCE
   PollDiscordPresence();
 #endif
@@ -2086,6 +2163,30 @@ void System::FrameDone()
   }
 
   // Kick off media capture early, might take a while.
+  SendFrameToMediaCapture();
+
+  ThrottleAndPresentFrame(false);
+
+  // Input poll already done above
+  if (s_runahead_frames == 0)
+  {
+    Host::PumpMessagesOnCPUThread();
+    InputManager::PollSources();
+    CheckForAndExitExecution();
+  }
+
+  g_gpu->RestoreDeviceContext();
+
+  // Update perf counters *after* throttling, we want to measure from start-of-frame
+  // to start-of-frame, not end-of-frame to end-of-frame (will be noisy due to different
+  // amounts of computation happening in each frame).
+  UpdatePerformanceCounters(GetGlobalTickCounter());
+
+  StartFrameGen();
+}
+
+void System::SendFrameToMediaCapture()
+{
   if (s_media_capture && s_media_capture->IsCapturingVideo()) [[unlikely]]
   {
     if (s_media_capture->GetVideoFPS() != GetThrottleFrequency()) [[unlikely]]
@@ -2107,7 +2208,10 @@ void System::FrameDone()
         StopMediaCapture();
     }
   }
+}
 
+void System::ThrottleAndPresentFrame(bool is_generated)
+{
   Common::Timer::Value current_time = Common::Timer::GetCurrentValue();
 
   // pre-frame sleep accounting (input lag reduction)
@@ -2117,8 +2221,9 @@ void System::FrameDone()
     AccumulatePreFrameSleepTime();
 
   // explicit present (frame pacing)
-  const bool is_unique_frame = (s_last_presented_internal_frame_number != s_internal_frame_number);
+  const bool is_unique_frame = (is_generated || s_last_presented_internal_frame_number != s_internal_frame_number);
   s_last_presented_internal_frame_number = s_internal_frame_number;
+  s_unique_frames_since_last_update += BoolToUInt32(is_unique_frame);
 
   const bool skip_this_frame = (((s_skip_presenting_duplicate_frames && !is_unique_frame &&
                                   s_skipped_frame_count < MAX_SKIPPED_DUPLICATE_FRAME_COUNT) ||
@@ -2172,21 +2277,6 @@ void System::FrameDone()
   }
 
   s_frame_start_time = current_time;
-
-  // Input poll already done above
-  if (s_runahead_frames == 0)
-  {
-    Host::PumpMessagesOnCPUThread();
-    InputManager::PollSources();
-    CheckForAndExitExecution();
-  }
-
-  g_gpu->RestoreDeviceContext();
-
-  // Update perf counters *after* throttling, we want to measure from start-of-frame
-  // to start-of-frame, not end-of-frame to end-of-frame (will be noisy due to different
-  // amounts of computation happening in each frame).
-  System::UpdatePerformanceCounters();
 }
 
 void System::SetThrottleFrequency(float frequency)
@@ -2343,7 +2433,8 @@ bool System::CreateGPU(GPURenderer renderer, bool is_switching, Error* error)
   return true;
 }
 
-bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_display, bool is_memory_state)
+bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_display, bool is_memory_state,
+                     bool is_rollback)
 {
   if (!sw.DoMarker("System"))
     return false;
@@ -2368,6 +2459,11 @@ bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_di
     }
   }
 
+  // The components look at their events while loading, and those which are pending at the moment have nothing to do
+  // with the state. So put back the right ones first, and once more at the end, since some are going to be rescheduled.
+  if (is_rollback && !TimingEvents::DoRollbackState(sw))
+    return false;
+
   if (!sw.DoMarker("CPU") || !CPU::DoState(sw))
     return false;
 
@@ -2383,6 +2479,8 @@ bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_di
   // saves using imprecise values for a frame in 30fps games.
   if (sw.IsReading() && g_settings.gpu_pgxp_enable && !is_memory_state)
     CPU::PGXP::Reset();
+  if (sw.IsReading() && !is_rollback)
+    CPU::DataFlow::Reset();
 
   if (!sw.DoMarker("Bus") || !Bus::DoState(sw))
     return false;
@@ -2400,7 +2498,7 @@ bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_di
   if (!sw.DoMarker("CDROM") || !CDROM::DoState(sw))
     return false;
 
-  if (!sw.DoMarker("Pad") || !Pad::DoState(sw, is_memory_state))
+  if (!sw.DoMarker("Pad") || !Pad::DoState(sw, is_memory_state, is_rollback))
     return false;
 
   if (!sw.DoMarker("Timers") || !Timers::DoState(sw))
@@ -2416,6 +2514,8 @@ bool System::DoState(StateWrapper& sw, GPUTexture** host_texture, bool update_di
     return false;
 
   if (!sw.DoMarker("Events") || !TimingEvents::DoState(sw))
+    return false;
+  if (is_rollback && !TimingEvents::DoRollbackState(sw))
     return false;
 
   if (!sw.DoMarker("Overclock"))
@@ -2485,11 +2585,13 @@ void System::InternalReset()
   if (IsShutdown())
     return;
 
+  ResetFrameGen();
   TimingEvents::Reset();
   CPU::Reset();
   CPU::CodeCache::Reset();
   if (g_settings.gpu_pgxp_enable)
     CPU::PGXP::Initialize();
+  CPU::DataFlow::Reset();
 
   Bus::Reset();
   DMA::Reset();
@@ -2699,7 +2801,7 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
   Achievements::DisableHardcoreMode();
 
   StateWrapper sw(buffer.state_data.cspan(0, buffer.state_size), StateWrapper::Mode::Read, buffer.version);
-  if (!DoState(sw, nullptr, update_display, false))
+  if (!DoState(sw, nullptr, update_display, false, false))
   {
     Error::SetStringView(error, "Save state stream is corrupted.");
     return false;
@@ -3004,7 +3106,7 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
 
   g_gpu->RestoreDeviceContext();
   StateWrapper sw(buffer->state_data.span(), StateWrapper::Mode::Write, SAVE_STATE_VERSION);
-  if (!DoState(sw, nullptr, false, false))
+  if (!DoState(sw, nullptr, false, false, false))
   {
     Error::SetStringView(error, "DoState() failed");
     return false;
@@ -3167,7 +3269,7 @@ float System::GetAudioNominalRate()
   return (s_throttler_enabled || s_syncing_to_host_with_vsync) ? s_target_speed : 1.0f;
 }
 
-void System::UpdatePerformanceCounters()
+void System::UpdatePerformanceCounters(GlobalTicks global_tick_counter)
 {
   const float frame_time = static_cast<float>(s_frame_timer.GetTimeMillisecondsAndReset());
   s_minimum_frame_time_accumulator =
@@ -3186,7 +3288,6 @@ void System::UpdatePerformanceCounters()
 
   const u32 frames_run = s_frame_number - s_last_frame_number;
   const float frames_runf = static_cast<float>(frames_run);
-  const GlobalTicks global_tick_counter = GetGlobalTickCounter();
 
   // TODO: Make the math here less rubbish
   const double pct_divider =
@@ -3203,6 +3304,7 @@ void System::UpdatePerformanceCounters()
   s_last_frame_number = s_frame_number;
   s_fps = static_cast<float>(s_internal_frame_number - s_last_internal_frame_number) / time;
   s_last_internal_frame_number = s_internal_frame_number;
+  s_presented_fps = static_cast<float>(std::exchange(s_unique_frames_since_last_update, 0)) / time;
   s_speed = static_cast<float>(static_cast<double>(global_tick_counter - s_last_global_tick_counter) /
                                (static_cast<double>(g_ticks_per_second) * time)) *
             100.0f;
@@ -3240,8 +3342,10 @@ void System::UpdatePerformanceCounters()
   if (s_pre_frame_sleep)
     UpdatePreFrameSleepTime();
 
-  VERBOSE_LOG("FPS: {:.2f} VPS: {:.2f} CPU: {:.2f} GPU: {:.2f} Average: {:.2f}ms Min: {:.2f}ms Max: {:.2f}ms", s_fps,
-              s_vps, s_cpu_thread_usage, s_gpu_usage, s_average_frame_time, s_minimum_frame_time, s_maximum_frame_time);
+  VERBOSE_LOG("FPS: {:.2f} VPS: {:.2f} Presented: {:.2f} CPU: {:.2f} GPU: {:.2f} Average: {:.2f}ms Min: {:.2f}ms "
+              "Max: {:.2f}ms",
+              s_fps, s_vps, s_presented_fps, s_cpu_thread_usage, s_gpu_usage, s_average_frame_time,
+              s_minimum_frame_time, s_maximum_frame_time);
 
   Host::OnPerformanceCountersUpdated();
 }
@@ -3260,6 +3364,7 @@ void System::ResetPerformanceCounters()
   s_average_frame_time_accumulator = 0.0f;
   s_minimum_frame_time_accumulator = 0.0f;
   s_maximum_frame_time_accumulator = 0.0f;
+  s_unique_frames_since_last_update = 0;
   s_frame_timer.Reset();
   s_fps_timer.Reset();
   ResetThrottler();
@@ -3323,9 +3428,11 @@ void System::UpdateSpeedLimiterState()
                      g_settings.turbo_speed :
                      (s_fast_forward_enabled ? g_settings.fast_forward_speed : g_settings.emulation_speed);
   s_throttler_enabled = (s_target_speed != 0.0f);
-  s_optimal_frame_pacing = (s_throttler_enabled && g_settings.display_optimal_frame_pacing);
+  s_optimal_frame_pacing =
+    (s_throttler_enabled && (g_settings.display_optimal_frame_pacing || g_settings.IsFrameGenerationEnabled()));
   s_skip_presenting_duplicate_frames = s_throttler_enabled && g_settings.display_skip_presenting_duplicate_frames;
-  s_pre_frame_sleep = s_optimal_frame_pacing && g_settings.display_pre_frame_sleep;
+  s_pre_frame_sleep = s_optimal_frame_pacing && g_settings.display_pre_frame_sleep &&
+                      g_settings.gpu_frame_generation_mode != GPUFrameGenerationMode::DoubleRefreshRate;
   s_can_sync_to_host = false;
   s_syncing_to_host = false;
   s_syncing_to_host_with_vsync = false;
@@ -3367,9 +3474,22 @@ void System::UpdateSpeedLimiterState()
   UpdateThrottlePeriod();
   ResetThrottler();
   UpdateDisplayVSync();
+  UpdateThreadTimeConstraints();
 
   if (g_settings.increase_timer_resolution)
     SetTimerResolutionIncreased(s_throttler_enabled);
+}
+
+void System::UpdateThreadTimeConstraints()
+{
+  // Motion is only smooth when images are displayed at the time which they were made for.
+  const bool enabled = (s_throttler_enabled && g_settings.IsFrameGenerationEnabled());
+  if (!enabled && !s_cpu_thread_has_time_constraints)
+    return;
+
+  const u64 period = static_cast<u64>(Common::Timer::ConvertValueToNanoseconds(s_frame_period));
+  s_cpu_thread_has_time_constraints =
+    (s_cpu_thread_handle.SetTimeConstraints(enabled, period, period / 2, period) && enabled);
 }
 
 void System::UpdateDisplayVSync()
@@ -4350,6 +4470,12 @@ void System::CheckForSettingsChanges(const Settings& old_settings)
       if (g_settings.gpu_pgxp_enable)
         CPU::PGXP::Initialize();
 
+      CPU::DataFlow::UpdateEnabled();
+      CPU::CodeCache::Reset();
+    }
+    else if (g_settings.IsFrameGenerationEnabled() != old_settings.IsFrameGenerationEnabled())
+    {
+      CPU::DataFlow::UpdateEnabled();
       CPU::CodeCache::Reset();
     }
 
@@ -4391,7 +4517,8 @@ void System::CheckForSettingsChanges(const Settings& old_settings)
         g_settings.display_pre_frame_sleep_buffer != old_settings.display_pre_frame_sleep_buffer ||
         g_settings.display_vsync != old_settings.display_vsync ||
         g_settings.display_disable_mailbox_presentation != old_settings.display_disable_mailbox_presentation ||
-        g_settings.sync_to_host_refresh_rate != old_settings.sync_to_host_refresh_rate)
+        g_settings.sync_to_host_refresh_rate != old_settings.sync_to_host_refresh_rate ||
+        g_settings.gpu_frame_generation_mode != old_settings.gpu_frame_generation_mode)
     {
       UpdateSpeedLimiterState();
     }
@@ -4612,6 +4739,10 @@ void System::ClearMemorySaveStates()
 {
   s_rewind_states.clear();
   s_runahead_states.clear();
+
+  ResetFrameGen();
+  for (FrameGenSlot& slot : s_frame_gen.slots)
+    slot.state = {};
 }
 
 void System::UpdateMemorySaveStateSettings()
@@ -4646,11 +4777,11 @@ void System::UpdateMemorySaveStateSettings()
     INFO_LOG("Runahead is active with {} frames", s_runahead_frames);
 }
 
-bool System::LoadMemoryState(const MemorySaveState& mss)
+bool System::LoadMemoryState(const MemorySaveState& mss, bool is_rollback)
 {
   StateWrapper sw(mss.state_data.cspan(), StateWrapper::Mode::Read, SAVE_STATE_VERSION);
   GPUTexture* host_texture = mss.vram_texture.get();
-  if (!DoState(sw, &host_texture, true, true)) [[unlikely]]
+  if (!DoState(sw, &host_texture, true, true, is_rollback)) [[unlikely]]
   {
     Host::ReportErrorAsync("Error", "Failed to load memory save state, resetting.");
     ResetSystem();
@@ -4660,14 +4791,14 @@ bool System::LoadMemoryState(const MemorySaveState& mss)
   return true;
 }
 
-bool System::SaveMemoryState(MemorySaveState* mss)
+bool System::SaveMemoryState(MemorySaveState* mss, bool is_rollback)
 {
   if (mss->state_data.empty())
     mss->state_data.resize(GetMaxSaveStateSize());
 
   GPUTexture* host_texture = mss->vram_texture.release();
   StateWrapper sw(mss->state_data.span(), StateWrapper::Mode::Write, SAVE_STATE_VERSION);
-  if (!DoState(sw, &host_texture, false, true))
+  if (!DoState(sw, &host_texture, false, true, is_rollback))
   {
     ERROR_LOG("Failed to create rewind state.");
     delete host_texture;
@@ -4697,7 +4828,7 @@ bool System::SaveRewindState()
     s_rewind_states.pop_front();
   }
 
-  if (!SaveMemoryState(&mss))
+  if (!SaveMemoryState(&mss, false))
     return false;
 
   s_rewind_states.push_back(std::move(mss));
@@ -4726,7 +4857,7 @@ bool System::LoadRewindState(u32 skip_saves /*= 0*/, bool consume_state /*=true 
   Common::Timer load_timer;
 #endif
 
-  if (!LoadMemoryState(s_rewind_states.back()))
+  if (!LoadMemoryState(s_rewind_states.back(), false))
     return false;
 
   if (consume_state)
@@ -4754,6 +4885,7 @@ void System::SetRewinding(bool enabled)
     const float load_frequency = std::min(g_settings.rewind_save_frequency, 1.0f);
     s_rewind_load_frequency = static_cast<s32>(std::ceil(load_frequency * s_throttle_frequency));
     s_rewind_load_counter = 0;
+    ResetFrameGen();
 
     if (!was_enabled && s_system_executing)
       s_system_interrupted = true;
@@ -4798,7 +4930,7 @@ void System::SaveRunaheadState()
     s_runahead_states.pop_front();
   }
 
-  if (!SaveMemoryState(&mss))
+  if (!SaveMemoryState(&mss, true))
   {
     ERROR_LOG("Failed to save runahead state.");
     return;
@@ -4822,7 +4954,7 @@ bool System::DoRunahead()
 
     // we need to replay and catch up - load the state,
     s_runahead_replay_pending = false;
-    if (s_runahead_states.empty() || !LoadMemoryState(s_runahead_states.front()))
+    if (s_runahead_states.empty() || !LoadMemoryState(s_runahead_states.front(), true))
     {
       s_runahead_states.clear();
       return false;
@@ -4876,6 +5008,8 @@ bool System::DoRunahead()
 
 void System::SetRunaheadReplayFlag()
 {
+  s_frame_gen.input_changed = true;
+
   if (s_runahead_frames == 0 || s_runahead_states.empty())
     return;
 
@@ -4884,6 +5018,389 @@ void System::SetRunaheadReplayFlag()
 #endif
 
   s_runahead_replay_pending = true;
+}
+
+bool System::CanGenerateFrames()
+{
+  if (!g_settings.IsFrameGenerationEnabled())
+    return false;
+
+  // Frames can only be known before they are due if there is a time at which they are due.
+  if ((!s_throttler_enabled && !s_syncing_to_host_with_vsync) || IsRunningAtNonStandardSpeed())
+    return false;
+
+  // These decide on their own what gets emulated when.
+  if (s_runahead_frames > 0 || IsRewinding() || s_frame_step_request)
+    return false;
+
+  // Whoever watches the machine from the outside must not see things which might not happen.
+  if (g_settings.pcdrv_enable || CPU::HasAnyBreakpoints())
+    return false;
+
+#ifdef ENABLE_SOCKET_MULTIPLEXER
+  if (s_socket_multiplexer && s_socket_multiplexer->HasAnyClientSockets())
+    return false;
+#endif
+
+  if (s_frame_gen.suspended_until != 0 && Common::Timer::GetCurrentValue() < s_frame_gen.suspended_until)
+    return false;
+
+  return g_gpu->CanGenerateFrames();
+}
+
+bool System::CanShowHalfFrames()
+{
+  if (g_settings.gpu_frame_generation_mode != GPUFrameGenerationMode::DoubleRefreshRate || !s_throttler_enabled)
+    return false;
+
+  // Presenting more often than the display refreshes doesn't help, and can block when vsync is enabled.
+  const float host_refresh_rate = g_gpu_device->GetWindowInfo().surface_refresh_rate;
+  return (host_refresh_rate <= 0.0f ||
+          host_refresh_rate >= (s_throttle_frequency * (g_gpu_device->IsVSyncModeBlocking() ? 1.99f : 1.5f)));
+}
+
+void System::ResetFrameGen()
+{
+  FrameGenState& fg = s_frame_gen;
+  if (!fg.recording)
+    return;
+
+  fg.num_slots = 0;
+  fg.num_shown = 0;
+  fg.frame_length = 0;
+  fg.num_short_frames = 0;
+  fg.num_late_images = 0;
+  fg.recording = false;
+  fg.running_ahead = false;
+  fg.save_pending = false;
+  fg.show_pending = false;
+  fg.has_half_image = false;
+  CPU::DataFlow::FinishMatching();
+  for (FrameGen::List& list : fg.lists)
+    list.Invalidate();
+  fg.matcher.Reset();
+
+  if (g_gpu)
+    g_gpu->SetFrameGenRecordList(nullptr);
+
+  // The machine does not go back anymore.
+  SPU::SetAudioOutputDeferred(false);
+}
+
+void System::OnBufferSwapped()
+{
+  FrameGenState& fg = s_frame_gen;
+  if (!CanGenerateFrames())
+  {
+    ResetFrameGen();
+    if (CPU::DataFlow::IsEnabled())
+      CPU::DataFlow::NextFrame(false);
+    return;
+  }
+
+  if (fg.recording)
+  {
+    // Some games set the address more than once, but there's only one image.
+    if (fg.vblanks_since_swap == 0)
+      return;
+
+    g_gpu->FinishFrameGenList();
+    fg.frame_length = fg.vblanks_since_swap;
+    fg.num_short_frames = (fg.frame_length == 1) ? (fg.num_short_frames + 1) : 0;
+  }
+
+  // From now on, the game is drawing the next image. There's nothing to fill in if it always has one for every vblank,
+  // so don't waste time on making copies of VRAM until that changes.
+  static constexpr u32 NUM_SHORT_FRAMES_BEFORE_IDLE = 30;
+  CPU::DataFlow::FinishMatching();
+  CPU::DataFlow::NextFrame(true);
+  fg.recording = true;
+  fg.vblanks_since_swap = 0;
+  fg.current_list = (fg.current_list + 1) % static_cast<u32>(fg.lists.size());
+  fg.lists[fg.current_list].Clear();
+  g_gpu->SetFrameGenRecordList(&fg.lists[fg.current_list]);
+  fg.current_start ^= 1;
+  g_gpu->SaveFrameGenStart(fg.current_start,
+                           (fg.num_short_frames < NUM_SHORT_FRAMES_BEFORE_IDLE || CanShowHalfFrames()));
+
+  if (fg.running_ahead)
+  {
+    // Going back is not possible if this happens right after the vblank. The new input is going to be late, but that's
+    // still better than showing the images late.
+    if (std::exchange(fg.save_pending, false))
+      fg.slots[fg.num_slots - 1].has_state = false;
+
+    fg.running_ahead = false;
+    fg.show_pending = true;
+    fg.swapped = true;
+    TimingEvents::RequestSafePoint();
+  }
+}
+
+bool System::HandleFrameGenVBlank()
+{
+  FrameGenState& fg = s_frame_gen;
+  fg.vblanks_since_swap++;
+
+  // It's rare, but the vblank can be faster than the safe point.
+  if (fg.show_pending) [[unlikely]]
+    ShowFrameGenSlots();
+
+  if (!fg.running_ahead)
+  {
+    if (std::exchange(fg.has_half_image, false))
+      PresentHalfFrame();
+
+    return false;
+  }
+
+  const u32 index = fg.num_slots++;
+  FrameGenSlot& slot = fg.slots[index];
+  slot.global_tick_counter = GetGlobalTickCounter();
+  slot.frame_number = s_frame_number;
+  slot.internal_frame_number = s_internal_frame_number;
+  slot.has_state = false;
+  g_gpu->CaptureDisplay(index);
+
+  // If the game needs too long, show what there is.
+  if (fg.num_slots == std::min(fg.frame_length + 1, FrameGen::MAX_LOOKAHEAD))
+  {
+    fg.running_ahead = false;
+    fg.show_pending = true;
+    fg.swapped = false;
+  }
+
+  fg.save_pending = true;
+  TimingEvents::RequestSafePoint();
+  return true;
+}
+
+void System::StartFrameGen()
+{
+  FrameGenState& fg = s_frame_gen;
+  if (!fg.recording || fg.running_ahead || fg.vblanks_since_swap != 1)
+    return;
+
+  if (!CanGenerateFrames())
+  {
+    ResetFrameGen();
+    return;
+  }
+
+  // Only do it if there's something to put images between.
+  const FrameGen::List& last_list = fg.lists[(fg.current_list + 2) % fg.lists.size()];
+  if (!last_list.IsValid() || last_list.GetPrimitives().size() < FrameGen::MIN_PRIMITIVES || fg.frame_length == 0 ||
+      fg.frame_length > FrameGen::MAX_LOOKAHEAD)
+  {
+    return;
+  }
+
+  fg.num_slots = 0;
+  fg.num_shown = 0;
+  fg.running_ahead = true;
+  fg.input_changed = false;
+}
+
+void System::OnSafePoint()
+{
+  FrameGenState& fg = s_frame_gen;
+  if (std::exchange(fg.save_pending, false))
+  {
+    FrameGenSlot& slot = fg.slots[fg.num_slots - 1];
+    slot.list_position = fg.lists[fg.current_list].GetPosition();
+    slot.data_flow_position = CPU::DataFlow::GetPosition();
+    slot.gte_completion_tick = CPU::g_state.gte_completion_tick;
+    slot.has_state = SaveMemoryState(&slot.state, true);
+
+    // Whatever is played from now on depends on what the player does then.
+    SPU::SetAudioOutputDeferred(true);
+    slot.num_audio_frames = SPU::GetDeferredAudioFrames();
+  }
+
+  if (fg.show_pending)
+    ShowFrameGenSlots();
+}
+
+void System::ShowFrameGenSlots()
+{
+  FrameGenState& fg = s_frame_gen;
+  fg.show_pending = false;
+
+  FrameGen::List& next_list = fg.lists[(fg.current_list + 2) % fg.lists.size()];
+  const FrameGen::List& last_list = fg.lists[(fg.current_list + 1) % fg.lists.size()];
+  const u32 next_start = fg.current_start ^ 1;
+  const float frame_length = static_cast<float>(fg.num_slots + 1);
+  const bool half_frames = CanShowHalfFrames();
+  const bool swapped = fg.swapped;
+  CPU::DataFlow::FinishMatching();
+  const bool can_generate = (swapped && (half_frames || fg.num_shown < fg.num_slots) && last_list.IsValid() &&
+                             next_list.IsValid() && fg.matcher.Match(last_list, next_list).same_scene);
+
+  // Do as much as possible while waiting for the display.
+  if (swapped && next_list.IsValid())
+    CPU::DataFlow::StartMatching(&fg.matcher, &next_list);
+
+  while (fg.num_shown < fg.num_slots)
+  {
+    const u32 index = fg.num_shown;
+    FrameGenSlot& slot = fg.slots[index];
+    const bool is_last = ((index + 1) == fg.num_slots);
+
+    if (half_frames && can_generate &&
+        g_gpu->DrawFrameGenList(next_list, next_start, (static_cast<float>(index) + 0.5f) / frame_length, true))
+    {
+      PresentHalfFrame();
+    }
+
+    const bool is_generated =
+      (can_generate && g_gpu->DrawFrameGenList(next_list, next_start, static_cast<float>(index + 1) / frame_length,
+                                               !is_last || half_frames));
+    if (is_generated && index == 0)
+      CheckFrameGenSpeed();
+
+    // The rest of the world must not notice that the emulated machine is already somewhere else.
+    const u32 frame_number = std::exchange(s_frame_number, slot.frame_number);
+    const u32 internal_frame_number = std::exchange(s_internal_frame_number, slot.internal_frame_number);
+    g_gpu->BeginFrameGenShow(is_generated ? std::optional<u32>() : std::optional<u32>(index));
+    Host::FrameDone();
+    SendFrameToMediaCapture();
+    ThrottleAndPresentFrame(is_generated);
+    g_gpu->EndFrameGenShow();
+    UpdatePerformanceCounters(slot.global_tick_counter);
+    s_frame_number = frame_number;
+    s_internal_frame_number = internal_frame_number;
+    fg.num_shown++;
+
+    Host::PumpMessagesOnCPUThread();
+    InputManager::PollSources();
+
+    // Nothing left to do if the machine is in a completely different state now.
+    if (fg.num_slots == 0)
+    {
+      CheckForAndExitExecution();
+      g_gpu->RestoreDeviceContext();
+      return;
+    }
+
+    if (s_rewind_save_counter > 0)
+      s_rewind_save_counter--;
+
+    // The machine is where it would be without all of this if nothing has changed. Otherwise, go back and let the game
+    // find out about it at the right time.
+    const bool is_current_state = (is_last && !swapped);
+    if ((fg.input_changed || IsExecutionInterrupted()) && !is_current_state && slot.has_state && IsValid())
+      RollBackFrameGen(index, swapped);
+
+    if (is_last)
+      SPU::SetAudioOutputDeferred(false);
+    else
+      SPU::FlushDeferredAudio(fg.slots[index + 1].num_audio_frames - slot.num_audio_frames);
+
+    fg.input_changed = false;
+    CheckForAndExitExecution();
+    g_gpu->RestoreDeviceContext();
+  }
+
+  // The last one gets shown halfway to the vblank which is going to be emulated next.
+  if (half_frames && can_generate)
+  {
+    fg.has_half_image = g_gpu->DrawFrameGenList(next_list, next_start, (frame_length - 0.5f) / frame_length, false);
+  }
+}
+
+void System::PresentHalfFrame()
+{
+  // Showing it at the wrong time looks worse than not showing it at all. If nothing has to wait for the display, then
+  // it's the right time until it gets closer to the next image, because in the worst case it isn't seen.
+  const Common::Timer::Value due_time = s_next_frame_time - s_frame_period / 2;
+  const Common::Timer::Value max_time = due_time + s_frame_period / (g_gpu_device->IsVSyncModeBlocking() ? 8 : 4);
+  if (Common::Timer::GetCurrentValue() > max_time || IsExecutionInterrupted())
+    return;
+
+  g_gpu->BeginFrameGenShow(std::nullopt);
+  if (g_gpu_device->GetFeatures().explicit_present)
+  {
+    const bool do_present = PresentDisplay(false, true);
+    Common::Timer::SleepUntil(due_time, g_settings.display_optimal_frame_pacing);
+    if (do_present)
+      g_gpu_device->SubmitPresent();
+  }
+  else
+  {
+    Common::Timer::SleepUntil(due_time, g_settings.display_optimal_frame_pacing);
+    PresentDisplay(false, false);
+  }
+  g_gpu->EndFrameGenShow();
+  g_gpu->RestoreDeviceContext();
+  s_unique_frames_since_last_update++;
+}
+
+void System::CheckFrameGenSpeed()
+{
+  static constexpr u32 MAX_LATE_IMAGES = 30;
+  static constexpr double SUSPEND_TIME = 10.0;
+
+  FrameGenState& fg = s_frame_gen;
+  const Common::Timer::Value current_time = Common::Timer::GetCurrentValue();
+  if (!s_throttler_enabled || current_time <= (s_next_frame_time + s_frame_period / 4))
+  {
+    fg.num_late_images -= BoolToUInt32(fg.num_late_images > 0);
+    return;
+  }
+
+  // Smooth motion isn't worth it if the whole game slows down.
+  if (++fg.num_late_images < MAX_LATE_IMAGES)
+    return;
+
+  WARNING_LOG("Host is too slow for frame generation, trying again in {} seconds.", SUSPEND_TIME);
+  Host::AddKeyedOSDMessage("frame_generation_suspended",
+                           TRANSLATE_STR("OSDMessage", "Frame generation is paused because the system is too slow."),
+                           Host::OSD_WARNING_DURATION);
+  fg.num_late_images = 0;
+  fg.suspended_until = current_time + Common::Timer::ConvertSecondsToValue(SUSPEND_TIME);
+}
+
+void System::RollBackFrameGen(u32 slot_index, bool swapped)
+{
+  FrameGenState& fg = s_frame_gen;
+  FrameGenSlot& slot = fg.slots[slot_index];
+
+  // Continue with the image which was being drawn at that time.
+  if (swapped)
+  {
+    fg.current_list = (fg.current_list + 2) % static_cast<u32>(fg.lists.size());
+    fg.current_start ^= 1;
+  }
+
+  CPU::DataFlow::FinishMatching();
+  g_gpu->SetFrameGenRecordList(nullptr);
+  if (LoadMemoryState(slot.state, true))
+  {
+    CPU::g_state.gte_completion_tick = slot.gte_completion_tick;
+    CPU::DataFlow::GoBackTo(slot.data_flow_position);
+    fg.lists[fg.current_list].GoBackTo(slot.list_position);
+    g_gpu->SetFrameGenRecordList(&fg.lists[fg.current_list]);
+
+    // Look ahead again, the game might need longer than before.
+    fg.num_slots = slot_index + 1;
+    fg.vblanks_since_swap = fg.num_slots + 1;
+    fg.running_ahead = swapped && !IsExecutionInterrupted();
+    fg.save_pending = false;
+    fg.show_pending = false;
+    fg.input_changed = false;
+
+    // Everything before this was sent already.
+    SPU::DiscardDeferredAudio();
+    SPU::SetAudioOutputDeferred(false);
+
+    // Don't leave an image from the future on the screen.
+    if (IsPaused())
+      InvalidateDisplay();
+  }
+
+  InterruptExecution();
+  CheckForAndExitExecution();
+  UnreachableCode();
 }
 
 void System::ShutdownSystem(bool save_resume_state)

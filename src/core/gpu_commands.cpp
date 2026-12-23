@@ -211,8 +211,11 @@ bool GPU::HandleInterruptRequestCommand()
 {
   DEBUG_LOG("GP0 interrupt request");
 
-  m_GPUSTAT.interrupt_request = true;
-  InterruptController::SetLineState(InterruptController::IRQ::GPU, true);
+  if (m_frame_gen_mode != FrameGenMode::Replay)
+  {
+    m_GPUSTAT.interrupt_request = true;
+    InterruptController::SetLineState(InterruptController::IRQ::GPU, true);
+  }
 
   m_fifo.RemoveOne();
   AddCommandTicks(1);
@@ -526,13 +529,14 @@ void GPU::FinishVRAMWrite()
 
   if (m_blit_remaining_words == 0)
   {
-    if (g_settings.debugging.dump_cpu_to_vram_copies)
+    if (g_settings.debugging.dump_cpu_to_vram_copies && m_frame_gen_mode != FrameGenMode::Replay)
     {
       DumpVRAMToFile(TinyString::from_format("cpu_to_vram_copy_{}.png", s_cpu_to_vram_dump_id++), m_vram_transfer.width,
                      m_vram_transfer.height, sizeof(u16) * m_vram_transfer.width, m_blit_buffer.data(), true);
     }
 
-    if (g_settings.texture_replacements.ShouldDumpVRAMWrite(m_vram_transfer.width, m_vram_transfer.height))
+    if (g_settings.texture_replacements.ShouldDumpVRAMWrite(m_vram_transfer.width, m_vram_transfer.height) &&
+        m_frame_gen_mode != FrameGenMode::Replay)
     {
       TextureReplacements::DumpVRAMWrite(m_vram_transfer.width, m_vram_transfer.height,
                                          reinterpret_cast<const u16*>(m_blit_buffer.data()));
@@ -577,6 +581,14 @@ bool GPU::HandleCopyRectangleVRAMToCPUCommand()
 {
   CHECK_COMMAND_SIZE(3);
   m_fifo.RemoveOne();
+
+  if (m_frame_gen_mode == FrameGenMode::Replay)
+  {
+    // The game has read this already.
+    m_fifo.Remove(2);
+    EndCommand();
+    return true;
+  }
 
   m_vram_transfer.x = Truncate16(FifoPeek() & VRAM_WIDTH_MASK);
   m_vram_transfer.y = Truncate16((FifoPop() >> 16) & VRAM_HEIGHT_MASK);

@@ -201,7 +201,17 @@
           <item row="7" column="1">
            <widget class="QComboBox" name="displayScaling"/>
           </item>
-          <item row="8" column="0" colspan="2">
+          <item row="8" column="0">
+           <widget class="QLabel" name="frameGenerationModeLabel">
+            <property name="text">
+             <string>Frame Generation:</string>
+            </property>
+           </widget>
+          </item>
+          <item row="8" column="1">
+           <widget class="QComboBox" name="frameGenerationMode"/>
+          </item>
+          <item row="9" column="0" colspan="2">
            <layout class="QGridLayout" name="gridLayout_2">
             <item row="1" column="1">
              <widget class="QCheckBox" name="pgxpDepthBuffer">

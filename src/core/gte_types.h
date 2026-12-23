@@ -127,6 +127,18 @@ union Regs
 };
 static_assert(sizeof(Regs) == (sizeof(u32) * NUM_REGS));
 
+/// The registers which decide where a vertex ends up on the screen.
+struct TransformRegs
+{
+  s16 RT[3][3];
+  u16 pad1;
+  s32 TR[3];
+  s32 OFX;
+  s32 OFY;
+  u16 H;
+  u16 pad2;
+};
+
 union Instruction
 {
   u32 bits;

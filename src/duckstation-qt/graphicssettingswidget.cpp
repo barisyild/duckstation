@@ -74,6 +74,9 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* dialog, QWidget* 
   SettingWidgetBinder::BindWidgetToEnumSetting(sif, m_ui.displayScaling, "Display", "Scaling",
                                                &Settings::ParseDisplayScaling, &Settings::GetDisplayScalingName,
                                                Settings::DEFAULT_DISPLAY_SCALING);
+  SettingWidgetBinder::BindWidgetToEnumSetting(
+    sif, m_ui.frameGenerationMode, "GPU", "FrameGeneration", &Settings::ParseFrameGenerationModeName,
+    &Settings::GetFrameGenerationModeName, Settings::DEFAULT_GPU_FRAME_GENERATION_MODE);
   SettingWidgetBinder::BindWidgetToIntSetting(sif, m_ui.gpuDownsampleScale, "GPU", "DownsampleScale", 1);
   SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.trueColor, "GPU", "TrueColor", false);
   SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.disableInterlacing, "GPU", "DisableInterlacing", true);
@@ -93,6 +96,8 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* dialog, QWidget* 
           &GraphicsSettingsWidget::onDownsampleModeChanged);
   connect(m_ui.trueColor, &QCheckBox::checkStateChanged, this, &GraphicsSettingsWidget::onTrueColorChanged);
   connect(m_ui.pgxpEnable, &QCheckBox::checkStateChanged, this, &GraphicsSettingsWidget::updatePGXPSettingsEnabled);
+  connect(m_ui.frameGenerationMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+          &GraphicsSettingsWidget::updatePGXPSettingsEnabled);
 
   SettingWidgetBinder::SetAvailability(m_ui.renderer,
                                        !m_dialog->hasGameTrait(GameDatabase::Trait::ForceSoftwareRenderer));
@@ -102,6 +107,8 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* dialog, QWidget* 
                                        !m_dialog->hasGameTrait(GameDatabase::Trait::DisableTextureFiltering));
   SettingWidgetBinder::SetAvailability(m_ui.trueColor, !m_dialog->hasGameTrait(GameDatabase::Trait::DisableTrueColor));
   SettingWidgetBinder::SetAvailability(m_ui.pgxpEnable, !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
+  SettingWidgetBinder::SetAvailability(m_ui.frameGenerationMode,
+                                       !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
   SettingWidgetBinder::SetAvailability(m_ui.disableInterlacing,
                                        !m_dialog->hasGameTrait(GameDatabase::Trait::ForceInterlacing));
   SettingWidgetBinder::SetAvailability(m_ui.widescreenHack,
@@ -311,6 +318,16 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* dialog, QWidget* 
     tr("Smooths out the blockiness of magnified textures on 3D objects by using filtering. <br>Will have a "
        "greater effect on higher resolution scales. <br>The JINC2 and especially xBR filtering modes are very "
        "demanding, and may not be worth the speed penalty."));
+  dialog->registerWidgetHelp(
+    m_ui.frameGenerationMode, tr("Frame Generation"),
+    QString::fromUtf8(Settings::GetFrameGenerationModeDisplayName(Settings::DEFAULT_GPU_FRAME_GENERATION_MODE)),
+    tr(
+      "Draws additional images between the frames of the game, with all geometry moved to where it is at that time. "
+      "This makes games which run at a lower frame rate appear as smooth as those running at 60 FPS, without changing "
+      "the speed or behavior of the game.<br>The 120 FPS option also draws an image between every two refreshes, and "
+      "needs a display with a high refresh rate.<br>PGXP Geometry Correction is always used in combination with this "
+      "option, and it is not available with the software renderer, runahead, or in games which are not compatible with "
+      "PGXP."));
   dialog->registerWidgetHelp(
     m_ui.spriteTextureFiltering, tr("Sprite Texture Filtering"),
     QString::fromUtf8(Settings::GetTextureFilterDisplayName(Settings::DEFAULT_GPU_TEXTURE_FILTER)),
@@ -655,6 +672,12 @@ void GraphicsSettingsWidget::setupAdditionalUi()
       QString::fromUtf8(Settings::GetDisplayScalingDisplayName(static_cast<DisplayScalingMode>(i))));
   }
 
+  for (u32 i = 0; i < static_cast<u32>(GPUFrameGenerationMode::Count); i++)
+  {
+    m_ui.frameGenerationMode->addItem(
+      QString::fromUtf8(Settings::GetFrameGenerationModeDisplayName(static_cast<GPUFrameGenerationMode>(i))));
+  }
+
   // Advanced Tab
 
   for (u32 i = 0; i < static_cast<u32>(DisplayExclusiveFullscreenControl::Count); i++)
@@ -756,7 +779,8 @@ void GraphicsSettingsWidget::updateRendererDependentOptions()
   m_ui.gpuDownsampleMode->setEnabled(is_hardware);
   m_ui.gpuDownsampleScale->setEnabled(is_hardware);
   m_ui.trueColor->setEnabled(is_hardware && !m_dialog->hasGameTrait(GameDatabase::Trait::DisableTrueColor));
-  m_ui.pgxpEnable->setEnabled(is_hardware && !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
+  m_ui.frameGenerationMode->setEnabled(is_hardware && !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
+  m_ui.frameGenerationModeLabel->setEnabled(is_hardware && !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
 
   m_ui.gpuLineDetectMode->setEnabled(is_hardware);
   m_ui.gpuLineDetectModeLabel->setEnabled(is_hardware);
@@ -920,10 +944,19 @@ void GraphicsSettingsWidget::populateGPUAdaptersAndResolutions(RenderAPI render_
 
 void GraphicsSettingsWidget::updatePGXPSettingsEnabled()
 {
-  const bool enabled = (effectiveRendererIsHardware() && m_dialog->getEffectiveBoolValue("GPU", "PGXPEnable", false) &&
-                        !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
+  // Frame generation can't work without PGXP, so it's always on in that case.
+  const bool available = (effectiveRendererIsHardware() && !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXP));
+  const bool required =
+    (Settings::ParseFrameGenerationModeName(
+       m_dialog
+         ->getEffectiveStringValue("GPU", "FrameGeneration",
+                                   Settings::GetFrameGenerationModeName(Settings::DEFAULT_GPU_FRAME_GENERATION_MODE))
+         .c_str())
+       .value_or(Settings::DEFAULT_GPU_FRAME_GENERATION_MODE) != GPUFrameGenerationMode::Disabled);
+  const bool enabled = (available && (required || m_dialog->getEffectiveBoolValue("GPU", "PGXPEnable", false)));
   const bool tc_enabled = (enabled && m_dialog->getEffectiveBoolValue("GPU", "PGXPTextureCorrection", true));
   const bool depth_enabled = (enabled && m_dialog->getEffectiveBoolValue("GPU", "PGXPDepthBuffer", false));
+  m_ui.pgxpEnable->setEnabled(available && !required);
   m_ui.tabs->setTabEnabled(TAB_INDEX_PGXP, enabled);
   m_ui.pgxpTab->setEnabled(enabled);
   m_ui.pgxpCulling->setEnabled(enabled && !m_dialog->hasGameTrait(GameDatabase::Trait::DisablePGXPCulling));

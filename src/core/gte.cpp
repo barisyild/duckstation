@@ -5,6 +5,7 @@
 
 #include "cpu_core.h"
 #include "cpu_core_private.h"
+#include "cpu_data_flow.h"
 #include "cpu_pgxp.h"
 #include "settings.h"
 
@@ -16,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstring>
 #include <numeric>
 
 namespace GTE {
@@ -42,6 +45,32 @@ struct Config
 ALIGN_TO_CACHE_LINE static Config s_config;
 
 #define REGS CPU::g_state.gte_regs
+
+/// Applies the widescreen hack to a projected coordinate.
+ALWAYS_INLINE static float ApplyPreciseAspectRatio(float x)
+{
+  switch (s_config.aspect_ratio)
+  {
+    case DisplayAspectRatio::MatchWindow:
+    case DisplayAspectRatio::Custom:
+      return x * s_config.custom_aspect_ratio_f;
+
+    case DisplayAspectRatio::R16_9:
+      return (x * 3.0f) / 4.0f;
+
+    case DisplayAspectRatio::R19_9:
+      return (x * 12.0f) / 19.0f;
+
+    case DisplayAspectRatio::R20_9:
+      return (x * 3.0f) / 5.0f;
+
+    case DisplayAspectRatio::Auto:
+    case DisplayAspectRatio::R4_3:
+    case DisplayAspectRatio::PAR1_1:
+    default:
+      return x;
+  }
+}
 
 ALWAYS_INLINE static u32 CountLeadingBits(u32 value)
 {
@@ -275,6 +304,23 @@ void GTE::UpdateAspectRatio()
 
   s_config.custom_aspect_ratio_f =
     static_cast<float>((4.0 / 3.0) / (static_cast<double>(num) / static_cast<double>(denom)));
+}
+
+void GTE::GetProjection(const TransformRegs& regs, float* offset_x, float* offset_y, float* scale_x, float* scale_y)
+{
+  *offset_x = static_cast<float>(regs.OFX) / static_cast<float>(1 << 16);
+  *offset_y = static_cast<float>(regs.OFY) / static_cast<float>(1 << 16);
+  *scale_x = ApplyPreciseAspectRatio(static_cast<float>(regs.H));
+  *scale_y = static_cast<float>(regs.H);
+}
+
+GTE::TransformRegs GTE::GetTransformRegs()
+{
+  // They are in the same order in both.
+  TransformRegs ret;
+  std::memcpy(&ret.RT, &REGS.RT, offsetof(TransformRegs, OFX));
+  std::memcpy(&ret.OFX, &REGS.OFX, sizeof(TransformRegs) - offsetof(TransformRegs, OFX));
+  return ret;
 }
 
 u32 GTE::ReadRegister(u32 index)
@@ -624,6 +670,15 @@ void GTE::Execute_MVMVA(Instruction inst)
     MulMatVecBuggy(M, T, Vx, Vy, Vz, inst.GetShift(), inst.lm);
 
   REGS.FLAG.UpdateError();
+
+  // Some games do this first, look at the result, and project it later.
+  if (CPU::DataFlow::IsEnabled() && CPU::DataFlow::IsVertexTransform(inst.bits))
+  {
+    TransformRegs regs = GetTransformRegs();
+    std::memcpy(regs.RT, M, sizeof(regs.RT));
+    std::memcpy(regs.TR, T, sizeof(regs.TR));
+    CPU::DataFlow::AddVertex(regs, std::array<s16, 3>{{Vx, Vy, Vz}}.data());
+  }
 }
 
 void GTE::Execute_SQR(Instruction inst)
@@ -769,32 +824,7 @@ void GTE::RTPS(const s16 V[3], u8 shift, bool lm, bool last)
     const float fofy = float(REGS.OFY) / float(1 << 16);
     float precise_x = precise_ir1 * precise_h_div_sz;
 
-    switch (s_config.aspect_ratio)
-    {
-      case DisplayAspectRatio::MatchWindow:
-      case DisplayAspectRatio::Custom:
-        precise_x = precise_x * s_config.custom_aspect_ratio_f;
-        break;
-
-      case DisplayAspectRatio::R16_9:
-        precise_x = (precise_x * 3.0f) / 4.0f;
-        break;
-
-      case DisplayAspectRatio::R19_9:
-        precise_x = (precise_x * 12.0f) / 19.0f;
-        break;
-
-      case DisplayAspectRatio::R20_9:
-        precise_x = (precise_x * 3.0f) / 5.0f;
-        break;
-
-      case DisplayAspectRatio::Auto:
-      case DisplayAspectRatio::R4_3:
-      case DisplayAspectRatio::PAR1_1:
-      default:
-        break;
-    }
-
+    precise_x = ApplyPreciseAspectRatio(precise_x);
     precise_x += fofx;
 
     float precise_y = fofy + (precise_ir2 * precise_h_div_sz);
@@ -802,6 +832,8 @@ void GTE::RTPS(const s16 V[3], u8 shift, bool lm, bool last)
     precise_x = std::clamp<float>(precise_x, -1024.0f, 1023.0f);
     precise_y = std::clamp<float>(precise_y, -1024.0f, 1023.0f);
     CPU::PGXP::GTE_RTPS(precise_x, precise_y, precise_z, REGS.dr32[14]);
+    if (CPU::DataFlow::IsEnabled())
+      CPU::DataFlow::AddVertex(V, precise_x, precise_y, precise_z);
   }
 
   if (last)

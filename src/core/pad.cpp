@@ -3,6 +3,7 @@
 
 #include "pad.h"
 #include "controller.h"
+#include "frame_gen.h"
 #include "host.h"
 #include "interrupt_controller.h"
 #include "memory_card.h"
@@ -21,6 +22,7 @@
 
 #include "IconsFontAwesome5.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 
@@ -83,7 +85,7 @@ union JOY_MODE
 };
 
 static bool CanTransfer();
-static bool ShouldAvoidSavingToState();
+static bool CanRollBack();
 static u32 GetMaximumRollbackFrames();
 
 static TickCount GetTransferTicks();
@@ -173,15 +175,15 @@ void Pad::Reset()
     s_multitaps[i].Reset();
 }
 
-bool Pad::ShouldAvoidSavingToState()
+bool Pad::CanRollBack()
 {
-  // Currently only runahead, will also be used for netplay.
-  return g_settings.IsRunaheadEnabled();
+  // Currently only runahead and frame generation, will also be used for netplay.
+  return (g_settings.IsRunaheadEnabled() || g_settings.IsFrameGenerationEnabled());
 }
 
 u32 Pad::GetMaximumRollbackFrames()
 {
-  return g_settings.runahead_frames;
+  return std::max(g_settings.runahead_frames, g_settings.IsFrameGenerationEnabled() ? FrameGen::MAX_LOOKAHEAD : 0u);
 }
 
 bool Pad::DoStateController(StateWrapper& sw, u32 i)
@@ -384,13 +386,13 @@ void Pad::RestoreMemoryCardState()
   for (u32 i = 0; i < NUM_CONTROLLER_AND_CARD_PORTS; i++)
   {
     if (s_memory_cards[i])
-      s_memory_cards[i]->DoState(sw);
+      s_memory_cards[i]->DoState(sw, true);
   }
 }
 
-bool Pad::DoState(StateWrapper& sw, bool is_memory_state)
+bool Pad::DoState(StateWrapper& sw, bool is_memory_state, bool is_rollback)
 {
-  if (is_memory_state && ShouldAvoidSavingToState())
+  if (is_rollback)
   {
     // We do a bit of trickery for memory states here to avoid writing 128KB * num_cards to the state.
     // Profiling shows that the card write scan be up to 17% of overall CPU time, so it's definitely worth skipping.
@@ -453,7 +455,7 @@ bool Pad::DoState(StateWrapper& sw, bool is_memory_state)
         if (s_memory_cards[i])
         {
           MemoryCard* const mc = process_memcard_state ? s_memory_cards[i].get() : dummy_card;
-          mc->DoState(sw);
+          mc->DoState(sw, true);
         }
       }
     }
@@ -465,8 +467,13 @@ bool Pad::DoState(StateWrapper& sw, bool is_memory_state)
       {
         // Ignore input state, use the current. I think we want this?
         s_controllers[i]->DoState(sw, false);
+        s_controllers[i]->DoTransferState(sw);
       }
     }
+
+    // Not part of save states either, but the transfer in progress has to continue with the right byte and device.
+    sw.Do(&s_active_device);
+    sw.Do(&s_transmit_value);
   }
   else
   {
@@ -501,6 +508,11 @@ bool Pad::DoState(StateWrapper& sw, bool is_memory_state)
 
       if (!DoStateMemcard(sw, i, is_memory_state))
         return false;
+
+      // With frame generation, states can also be loaded in the middle of a frame. How far the controller has got with
+      // a transfer isn't saved, so it can't continue with that. Games try it again in the next frame.
+      if (sw.IsReading() && s_controllers[i])
+        s_controllers[i]->ResetTransferState();
     }
   }
 
@@ -777,6 +789,20 @@ void Pad::DoTransfer(TickCount ticks_late)
   {
     case ActiveDevice::None:
     {
+      // address of a memory card, or one of four when they're connected to a multitap
+      if (data_out >= 0x81 && data_out <= 0x84)
+      {
+        // back up memory card state in case we roll back to before this transfer begun. this has to be done before the
+        // card receives the first byte, otherwise it'd be left in the middle of a transfer after restoring it
+        const u32 frame_number = System::GetFrameNumber();
+
+        // consider u32 overflow case
+        if (CanRollBack() && (frame_number - s_last_memory_card_transfer_frame) > GetMaximumRollbackFrames())
+          BackupMemoryCardState();
+
+        s_last_memory_card_transfer_frame = frame_number;
+      }
+
       if (s_multitaps[s_JOY_CTRL.SLOT].IsEnabled())
       {
         if ((ack = s_multitaps[s_JOY_CTRL.SLOT].Transfer(data_out, &data_in)) == true)
@@ -800,16 +826,6 @@ void Pad::DoTransfer(TickCount ticks_late)
             // memory card responded, make it the active device until non-ack
             TRACE_LOG("Transfer to memory card, data_out=0x{:02X}, data_in=0x{:02X}", data_out, data_in);
             s_active_device = ActiveDevice::MemoryCard;
-
-            // back up memory card state in case we roll back to before this transfer begun
-            const u32 frame_number = System::GetFrameNumber();
-
-            // consider u32 overflow case
-            if (ShouldAvoidSavingToState() &&
-                (frame_number - s_last_memory_card_transfer_frame) > GetMaximumRollbackFrames())
-              BackupMemoryCardState();
-
-            s_last_memory_card_transfer_frame = frame_number;
           }
         }
         else
@@ -847,6 +863,9 @@ void Pad::DoTransfer(TickCount ticks_late)
     {
       if (s_multitaps[s_JOY_CTRL.SLOT].IsEnabled())
       {
+        if (s_multitaps[s_JOY_CTRL.SLOT].IsReadingMemoryCard())
+          s_last_memory_card_transfer_frame = System::GetFrameNumber();
+
         ack = s_multitaps[s_JOY_CTRL.SLOT].Transfer(data_out, &data_in);
         TRACE_LOG("Transfer tap {}, sent 0x{:02X}, received 0x{:02X}, acked: {}", static_cast<int>(s_JOY_CTRL.SLOT),
                   data_out, data_in, ack ? "true" : "false");

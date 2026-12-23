@@ -270,6 +270,36 @@ bool Threading::ThreadHandle::SetAffinity(u64 processor_mask) const
 #endif
 }
 
+bool Threading::ThreadHandle::SetTimeConstraints(bool enabled, u64 period, u64 typical_time, u64 maximum_time) const
+{
+#ifdef __APPLE__
+  if (!m_native_handle)
+    return false;
+
+  const thread_act_t thread = pthread_mach_thread_np((pthread_t)m_native_handle);
+  if (!enabled)
+  {
+    thread_standard_policy_data_t policy = {};
+    return (thread_policy_set(thread, THREAD_STANDARD_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                              THREAD_STANDARD_POLICY_COUNT) == KERN_SUCCESS);
+  }
+
+  mach_timebase_info_data_t timebase;
+  mach_timebase_info(&timebase);
+  const auto to_mach_time = [&timebase](u64 ns) { return static_cast<u32>(ns * timebase.denom / timebase.numer); };
+
+  thread_time_constraint_policy_data_t policy = {};
+  policy.period = to_mach_time(period);
+  policy.computation = to_mach_time(typical_time);
+  policy.constraint = to_mach_time(maximum_time);
+  policy.preemptible = true;
+  return (thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                            THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS);
+#else
+  return false;
+#endif
+}
+
 Threading::Thread::Thread() = default;
 
 Threading::Thread::Thread(Thread&& thread) : ThreadHandle(thread), m_stack_size(thread.m_stack_size)

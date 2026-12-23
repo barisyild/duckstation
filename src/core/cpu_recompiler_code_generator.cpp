@@ -5,6 +5,7 @@
 #include "common/log.h"
 #include "cpu_core.h"
 #include "cpu_core_private.h"
+#include "cpu_data_flow.h"
 #include "cpu_disasm.h"
 #include "cpu_pgxp.h"
 #include "gte.h"
@@ -1005,6 +1006,12 @@ void CodeGenerator::BlockPrologue()
   }
 
   EmitICacheCheckAndUpdate();
+
+  if (DataFlow::IsEnabled())
+  {
+    const u32 program = DataFlow::AddProgram({m_block->Instructions(), m_block->size}, m_block->pc);
+    EmitFunctionCall(nullptr, &DataFlow::BeginBlock, Value::FromConstantU32(program));
+  }
 
   // we don't know the state of the last block, so assume load delays might be in progress
   // TODO: Pull load delay into register cache

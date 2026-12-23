@@ -107,6 +107,14 @@ enum class GPUDownsampleMode : u8
   Count
 };
 
+enum class GPUFrameGenerationMode : u8
+{
+  Disabled,
+  RefreshRate,
+  DoubleRefreshRate,
+  Count
+};
+
 enum class GPUWireframeMode : u8
 {
   Disabled,

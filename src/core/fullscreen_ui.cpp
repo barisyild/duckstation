@@ -4203,7 +4203,15 @@ void FullscreenUI::DrawDisplaySettingsPage()
   }
 
   const bool true_color_enabled = (is_hardware && GetEffectiveBoolSetting(bsi, "GPU", "TrueColor", false));
-  const bool pgxp_enabled = (is_hardware && GetEffectiveBoolSetting(bsi, "GPU", "PGXPEnable", false));
+  const bool frame_generation_enabled =
+    (is_hardware &&
+     Settings::ParseFrameGenerationModeName(
+       GetEffectiveTinyStringSetting(bsi, "GPU", "FrameGeneration",
+                                     Settings::GetFrameGenerationModeName(Settings::DEFAULT_GPU_FRAME_GENERATION_MODE))
+         .c_str())
+         .value_or(Settings::DEFAULT_GPU_FRAME_GENERATION_MODE) != GPUFrameGenerationMode::Disabled);
+  const bool pgxp_enabled =
+    (is_hardware && (frame_generation_enabled || GetEffectiveBoolSetting(bsi, "GPU", "PGXPEnable", false)));
   const bool texture_correction_enabled =
     (pgxp_enabled && GetEffectiveBoolSetting(bsi, "GPU", "PGXPTextureCorrection", true));
 
@@ -4272,6 +4280,13 @@ void FullscreenUI::DrawDisplaySettingsPage()
 
   if (is_hardware)
   {
+    DrawEnumSetting(bsi, FSUI_CSTR("Frame Generation"),
+                    FSUI_CSTR("Draws additional images between the frames of the game, making its motion smoother. "
+                              "Always uses PGXP geometry correction."),
+                    "GPU", "FrameGeneration", Settings::DEFAULT_GPU_FRAME_GENERATION_MODE,
+                    &Settings::ParseFrameGenerationModeName, &Settings::GetFrameGenerationModeName,
+                    &Settings::GetFrameGenerationModeDisplayName, GPUFrameGenerationMode::Count);
+
     DrawToggleSetting(bsi, FSUI_CSTR("True Color Rendering"),
                       FSUI_CSTR("Disables dithering and uses the full 8 bits per channel of color information."), "GPU",
                       "TrueColor", true);
@@ -4287,7 +4302,7 @@ void FullscreenUI::DrawDisplaySettingsPage()
       bsi, FSUI_CSTR("PGXP Geometry Correction"),
       FSUI_CSTR("Reduces \"wobbly\" polygons by attempting to preserve the fractional component through memory "
                 "transfers."),
-      "GPU", "PGXPEnable", false);
+      "GPU", "PGXPEnable", false, !frame_generation_enabled);
 
     DrawToggleSetting(bsi, FSUI_CSTR("PGXP Depth Buffer"),
                       FSUI_CSTR("Reduces polygon Z-fighting through depth testing. Low compatibility with games."),
@@ -7377,6 +7392,7 @@ TRANSLATE_NOOP("FullscreenUI", "Downloads covers from a user-specified URL templ
 TRANSLATE_NOOP("FullscreenUI", "Downsamples the rendered image prior to displaying it. Can improve overall image quality in mixed 2D/3D games.");
 TRANSLATE_NOOP("FullscreenUI", "Downsampling");
 TRANSLATE_NOOP("FullscreenUI", "Downsampling Display Scale");
+TRANSLATE_NOOP("FullscreenUI", "Draws additional images between the frames of the game, making its motion smoother. Always uses PGXP geometry correction.");
 TRANSLATE_NOOP("FullscreenUI", "Duck icon by icons8 (https://icons8.com/icon/74847/platforms.undefined.short-title)");
 TRANSLATE_NOOP("FullscreenUI", "DuckStation is a free and open-source simulator/emulator of the Sony PlayStation(TM) console, focusing on playability, speed, and long-term maintainability.");
 TRANSLATE_NOOP("FullscreenUI", "Dump Replaceable VRAM Writes");
@@ -7440,6 +7456,7 @@ TRANSLATE_NOOP("FullscreenUI", "Forces a full rescan of all games previously ide
 TRANSLATE_NOOP("FullscreenUI", "Forces blending to be done in the shader at 16-bit precision, when not using true color. Non-trivial performance impact, and unnecessary for most games.");
 TRANSLATE_NOOP("FullscreenUI", "Forces the use of FIFO over Mailbox presentation, i.e. double buffering instead of triple buffering. Usually results in worse frame pacing.");
 TRANSLATE_NOOP("FullscreenUI", "Forcibly mutes both CD-DA and XA audio from the CD-ROM. Can be used to disable background music in some games.");
+TRANSLATE_NOOP("FullscreenUI", "Frame Generation");
 TRANSLATE_NOOP("FullscreenUI", "Frame Time Buffer");
 TRANSLATE_NOOP("FullscreenUI", "From File...");
 TRANSLATE_NOOP("FullscreenUI", "Fullscreen Resolution");

@@ -8,6 +8,7 @@
 #include "cpu_pgxp.h"
 #include "bus.h"
 #include "cpu_core.h"
+#include "cpu_data_flow.h"
 #include "cpu_disasm.h"
 #include "settings.h"
 
@@ -79,6 +80,7 @@ static PGXPValue& GetSXY1();
 static PGXPValue& GetSXY2();
 static PGXPValue& PushSXY();
 
+static void AddAddress(u32 addr);
 static PGXPValue* GetPtr(u32 addr);
 static const PGXPValue& ValidateAndLoadMem(u32 addr, u32 value);
 static void ValidateAndLoadMem16(PGXPValue& dest, u32 addr, u32 value, bool sign);
@@ -256,6 +258,12 @@ ALWAYS_INLINE CPU::PGXPValue& CPU::PGXP::PushSXY()
   g_state.pgxp_gte[12] = g_state.pgxp_gte[13];
   g_state.pgxp_gte[13] = g_state.pgxp_gte[14];
   return g_state.pgxp_gte[14];
+}
+
+ALWAYS_INLINE void CPU::PGXP::AddAddress(u32 addr)
+{
+  if (DataFlow::IsEnabled())
+    DataFlow::AddAddress(addr);
 }
 
 ALWAYS_INLINE_RELEASE CPU::PGXPValue* CPU::PGXP::GetPtr(u32 addr)
@@ -547,6 +555,8 @@ void CPU::PGXP::CPU_MTC2(Instruction instr, u32 rtVal)
 
 void CPU::PGXP::CPU_LWC2(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   // GTE_D[Rt] = Mem[addr]
   LOG_VALUES_LOAD(addr, rtVal);
 
@@ -556,6 +566,8 @@ void CPU::PGXP::CPU_LWC2(Instruction instr, u32 addr, u32 rtVal)
 
 void CPU::PGXP::CPU_SWC2(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   //  Mem[addr] = GTE_D[Rt]
   const u32 idx = static_cast<u32>(instr.r.rt.GetValue());
   PGXPValue& prtVal = g_state.pgxp_gte[idx];
@@ -648,6 +660,8 @@ bool CPU::PGXP::GetPreciseVertex(u32 addr, u32 value, int x, int y, int xOffs, i
 
 void CPU::PGXP::CPU_LW(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   // Rt = Mem[Rs + Im]
   LOG_VALUES_LOAD(addr, rtVal);
   SetRtValue(instr, ValidateAndLoadMem(addr, rtVal));
@@ -655,12 +669,16 @@ void CPU::PGXP::CPU_LW(Instruction instr, u32 addr, u32 rtVal)
 
 void CPU::PGXP::CPU_LBx(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   LOG_VALUES_LOAD(addr, rtVal);
   SetRtValue(instr, INVALID_VALUE);
 }
 
 void CPU::PGXP::CPU_LH(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   // Rt = Mem[Rs + Im] (sign extended)
   LOG_VALUES_LOAD(addr, rtVal);
   ValidateAndLoadMem16(GetRtValue(instr), addr, rtVal, true);
@@ -668,6 +686,8 @@ void CPU::PGXP::CPU_LH(Instruction instr, u32 addr, u32 rtVal)
 
 void CPU::PGXP::CPU_LHU(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   // Rt = Mem[Rs + Im] (zero extended)
   LOG_VALUES_LOAD(addr, rtVal);
   ValidateAndLoadMem16(GetRtValue(instr), addr, rtVal, false);
@@ -675,12 +695,16 @@ void CPU::PGXP::CPU_LHU(Instruction instr, u32 addr, u32 rtVal)
 
 void CPU::PGXP::CPU_SB(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   LOG_VALUES_STORE(instr.r.rt.GetValue(), rtVal, addr);
   WriteMem(addr, INVALID_VALUE);
 }
 
 void CPU::PGXP::CPU_SH(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   LOG_VALUES_STORE(instr.r.rt.GetValue(), rtVal, addr);
   PGXPValue& prtVal = ValidateAndGetRtValue(instr, rtVal);
   WriteMem16(addr, prtVal);
@@ -688,6 +712,8 @@ void CPU::PGXP::CPU_SH(Instruction instr, u32 addr, u32 rtVal)
 
 void CPU::PGXP::CPU_SW(Instruction instr, u32 addr, u32 rtVal)
 {
+  AddAddress(addr);
+
   // Mem[Rs + Im] = Rt
   LOG_VALUES_STORE(instr.r.rt.GetValue(), rtVal, addr);
   PGXPValue& prtVal = ValidateAndGetRtValue(instr, rtVal);

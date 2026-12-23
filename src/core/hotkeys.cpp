@@ -4,6 +4,7 @@
 #include "achievements.h"
 #include "cpu_code_cache.h"
 #include "cpu_core.h"
+#include "cpu_data_flow.h"
 #include "cpu_pgxp.h"
 #include "fullscreen_ui.h"
 #include "gpu.h"
@@ -395,6 +396,7 @@ DEFINE_HOTKEY("TogglePGXP", TRANSLATE_NOOP("Hotkeys", "Graphics"), TRANSLATE_NOO
                     CPU::PGXP::Initialize();
                   else
                     CPU::PGXP::Shutdown();
+                  CPU::DataFlow::UpdateEnabled();
 
                   // we need to recompile all blocks if pgxp is toggled on/off
                   CPU::CodeCache::Reset();

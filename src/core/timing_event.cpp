@@ -12,6 +12,8 @@
 #include "common/log.h"
 #include "common/thirdparty/SmallVector.h"
 
+#include <utility>
+
 Log_SetChannel(TimingEvents);
 
 namespace TimingEvents {
@@ -23,6 +25,7 @@ static void AddActiveEvent(TimingEvent* event);
 static void RemoveActiveEvent(TimingEvent* event);
 static void SortEvents();
 static TimingEvent* FindActiveEvent(const std::string_view name);
+static TimingEvent* FindRegisteredEvent(u32 id);
 static void CommitGlobalTicks(const GlobalTicks new_global_ticks);
 
 namespace {
@@ -35,10 +38,15 @@ struct TimingEventsState
   GlobalTicks current_event_next_run_time = 0;
   GlobalTicks global_tick_counter = 0;
   GlobalTicks event_run_tick_counter = 0;
+  bool safe_point_requested = false;
 };
 } // namespace
 
 ALIGN_TO_CACHE_LINE static TimingEventsState s_state;
+
+// Most events are static, these have to be usable before anything gets constructed.
+static constinit TimingEvent* s_registered_events_head = nullptr;
+static constinit u32 s_next_event_id = 0;
 
 } // namespace TimingEvents
 
@@ -68,6 +76,7 @@ void TimingEvents::Reset()
 {
   s_state.global_tick_counter = 0;
   s_state.event_run_tick_counter = 0;
+  s_state.safe_point_requested = false;
 }
 
 void TimingEvents::Shutdown()
@@ -80,7 +89,13 @@ void TimingEvents::UpdateCPUDowncount()
   DebugAssert(s_state.active_events_head->m_next_run_time >= s_state.global_tick_counter);
   const u32 event_downcount =
     static_cast<u32>(s_state.active_events_head->m_next_run_time - s_state.global_tick_counter);
-  CPU::g_state.downcount = CPU::HasPendingInterrupt() ? 0 : event_downcount;
+  CPU::g_state.downcount = (CPU::HasPendingInterrupt() || s_state.safe_point_requested) ? 0 : event_downcount;
+}
+
+void TimingEvents::RequestSafePoint()
+{
+  s_state.safe_point_requested = true;
+  CPU::g_state.downcount = 0;
 }
 
 TimingEvent** TimingEvents::GetHeadEventPtr()
@@ -299,6 +314,17 @@ static TimingEvent* TimingEvents::FindActiveEvent(const std::string_view name)
   return nullptr;
 }
 
+TimingEvent* TimingEvents::FindRegisteredEvent(u32 id)
+{
+  for (TimingEvent* event = s_registered_events_head; event; event = event->next_registered)
+  {
+    if (event->m_id == id)
+      return event;
+  }
+
+  return nullptr;
+}
+
 bool TimingEvents::IsRunningEvents()
 {
   return (s_state.current_event != nullptr);
@@ -376,7 +402,16 @@ void TimingEvents::RunEvents()
     if (CPU::HasPendingInterrupt())
       CPU::DispatchInterrupt();
 
+    // Has to wait until there's nothing left to run.
+    const bool safe_point_requested = std::exchange(s_state.safe_point_requested, false);
     UpdateCPUDowncount();
+    if (safe_point_requested) [[unlikely]]
+    {
+      if (CPU::GetPendingTicks() < CPU::g_state.downcount)
+        System::OnSafePoint();
+      else
+        s_state.safe_point_requested = true;
+    }
   } while (CPU::GetPendingTicks() >= CPU::g_state.downcount);
 }
 
@@ -519,18 +554,109 @@ bool TimingEvents::DoState(StateWrapper& sw)
   return !sw.HasError();
 }
 
+bool TimingEvents::DoRollbackState(StateWrapper& sw)
+{
+  // The order of events is not final while one of them is running.
+  bool can_restore = !IsRunningEvents();
+  sw.Do(&can_restore);
+  if (!can_restore)
+    return !sw.HasError();
+
+  u32 event_count = s_state.active_event_count;
+  sw.Do(&s_state.global_tick_counter);
+  sw.Do(&s_state.event_run_tick_counter);
+  sw.Do(&event_count);
+
+  if (sw.IsWriting())
+  {
+    for (TimingEvent* event = s_state.active_events_head; event; event = event->next)
+    {
+      sw.Do(&event->m_id);
+      sw.Do(&event->m_next_run_time);
+      sw.Do(&event->m_last_run_time);
+      sw.Do(&event->m_period);
+      sw.Do(&event->m_interval);
+    }
+
+    return !sw.HasError();
+  }
+
+  TimingEvent* next = s_state.active_events_head;
+  while (next)
+  {
+    TimingEvent* const event = next;
+    next = event->next;
+    event->prev = nullptr;
+    event->next = nullptr;
+    event->m_active = false;
+  }
+
+  s_state.active_events_head = nullptr;
+  s_state.active_events_tail = nullptr;
+  s_state.active_event_count = 0;
+  s_state.current_event = nullptr;
+
+  for (u32 i = 0; i < event_count; i++)
+  {
+    u32 id;
+    GlobalTicks next_run_time, last_run_time;
+    TickCount period, interval;
+    sw.Do(&id);
+    sw.Do(&next_run_time);
+    sw.Do(&last_run_time);
+    sw.Do(&period);
+    sw.Do(&interval);
+    if (sw.HasError())
+      return false;
+
+    TimingEvent* const event = FindRegisteredEvent(id);
+    if (!event)
+    {
+      // Belonged to a controller or memory card which has been removed.
+      WARNING_LOG("Event {} does not exist anymore.", id);
+      continue;
+    }
+
+    event->m_next_run_time = next_run_time;
+    event->m_last_run_time = last_run_time;
+    event->m_period = period;
+    event->m_interval = interval;
+    event->m_active = true;
+
+    // They were sorted already.
+    event->prev = s_state.active_events_tail;
+    if (s_state.active_events_tail)
+      s_state.active_events_tail->next = event;
+    else
+      s_state.active_events_head = event;
+    s_state.active_events_tail = event;
+    s_state.active_event_count++;
+  }
+
+  UpdateCPUDowncount();
+  return true;
+}
+
 TimingEvent::TimingEvent(const std::string_view name, TickCount period, TickCount interval,
                          TimingEventCallback callback, void* callback_param)
-  : m_callback(callback), m_callback_param(callback_param), m_period(period), m_interval(interval), m_name(name)
+  : next_registered(TimingEvents::s_registered_events_head), m_callback(callback), m_callback_param(callback_param),
+    m_period(period), m_interval(interval), m_id(TimingEvents::s_next_event_id++), m_name(name)
 {
   const GlobalTicks ts = TimingEvents::GetTimestampForNewEvent();
   m_last_run_time = ts;
   m_next_run_time = ts + static_cast<u32>(interval);
+
+  TimingEvents::s_registered_events_head = this;
 }
 
 TimingEvent::~TimingEvent()
 {
   DebugAssert(!m_active);
+
+  TimingEvent** ptr = &TimingEvents::s_registered_events_head;
+  while (*ptr != this)
+    ptr = &(*ptr)->next_registered;
+  *ptr = next_registered;
 }
 
 TickCount TimingEvent::GetTicksSinceLastExecution() const

@@ -5,6 +5,7 @@
 #include "cpu_code_cache_private.h"
 #include "cpu_core.h"
 #include "cpu_core_private.h"
+#include "cpu_data_flow.h"
 #include "cpu_disasm.h"
 #include "cpu_recompiler_types.h"
 #include "host.h"
@@ -731,6 +732,7 @@ void CPU::CodeCache::ClearBlocks()
   s_fastmem_backpatch_info.clear();
   s_fastmem_faulting_pcs.clear();
   s_block_links.clear();
+  DataFlow::ClearPrograms();
 
   for (Block* block : s_blocks)
   {

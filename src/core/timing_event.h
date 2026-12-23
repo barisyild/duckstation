@@ -61,6 +61,8 @@ public:
   TimingEvent* prev = nullptr;
   TimingEvent* next = nullptr;
 
+  TimingEvent* next_registered; ///< All events which exist are in this list, whether they're active or not.
+
   TimingEventCallback m_callback;
   void* m_callback_param;
 
@@ -69,6 +71,7 @@ public:
 
   TickCount m_period;
   TickCount m_interval;
+  u32 m_id; ///< Never used again after the event is destroyed.
   bool m_active = false;
 
   std::string_view m_name;
@@ -85,12 +88,21 @@ void Shutdown();
 
 bool DoState(StateWrapper& sw);
 
+/// Loading a normal state leaves it to the components to activate their events again. This works without having to know
+/// which events exist, but is not always exactly what was saved. This restores precisely the events which were active,
+/// and also the order of those which are due at the same time. Nothing happens if the state was saved within an event.
+bool DoRollbackState(StateWrapper& sw);
+
 bool IsRunningEvents();
 void CancelRunningEvent();
 void RunEvents();
 void CommitLeftoverTicks();
 
 void UpdateCPUDowncount();
+
+/// Calls System::OnSafePoint() as soon as no event is running and the CPU is between two blocks. In contrast to the
+/// middle of an event or memory access, a state which is saved there continues in exactly the same way when loaded.
+void RequestSafePoint();
 
 TimingEvent** GetHeadEventPtr();
 

@@ -224,6 +224,11 @@ void Settings::Load(SettingsInterface& si, SettingsInterface& controller_si)
       si.GetStringValue("GPU", "DownsampleMode", GetDownsampleModeName(DEFAULT_GPU_DOWNSAMPLE_MODE)).c_str())
       .value_or(DEFAULT_GPU_DOWNSAMPLE_MODE);
   gpu_downsample_scale = static_cast<u8>(si.GetUIntValue("GPU", "DownsampleScale", 1));
+  gpu_frame_generation_mode =
+    ParseFrameGenerationModeName(
+      si.GetStringValue("GPU", "FrameGeneration", GetFrameGenerationModeName(DEFAULT_GPU_FRAME_GENERATION_MODE))
+        .c_str())
+      .value_or(DEFAULT_GPU_FRAME_GENERATION_MODE);
   gpu_wireframe_mode =
     ParseGPUWireframeMode(
       si.GetStringValue("GPU", "WireframeMode", GetGPUWireframeModeName(DEFAULT_GPU_WIREFRAME_MODE)).c_str())
@@ -232,7 +237,8 @@ void Settings::Load(SettingsInterface& si, SettingsInterface& controller_si)
   gpu_force_ntsc_timings = si.GetBoolValue("GPU", "ForceNTSCTimings", false);
   gpu_widescreen_hack = si.GetBoolValue("GPU", "WidescreenHack", false);
   display_24bit_chroma_smoothing = si.GetBoolValue("GPU", "ChromaSmoothing24Bit", false);
-  gpu_pgxp_enable = si.GetBoolValue("GPU", "PGXPEnable", false);
+  gpu_pgxp_enable = (si.GetBoolValue("GPU", "PGXPEnable", false) ||
+                     gpu_frame_generation_mode != GPUFrameGenerationMode::Disabled); // needs precise vertices
   gpu_pgxp_culling = si.GetBoolValue("GPU", "PGXPCulling", true);
   gpu_pgxp_texture_correction = si.GetBoolValue("GPU", "PGXPTextureCorrection", true);
   gpu_pgxp_color_correction = si.GetBoolValue("GPU", "PGXPColorCorrection", false);
@@ -533,6 +539,7 @@ void Settings::Save(SettingsInterface& si, bool ignore_base) const
   si.SetStringValue("GPU", "LineDetectMode", GetLineDetectModeName(gpu_line_detect_mode));
   si.SetStringValue("GPU", "DownsampleMode", GetDownsampleModeName(gpu_downsample_mode));
   si.SetUIntValue("GPU", "DownsampleScale", gpu_downsample_scale);
+  si.SetStringValue("GPU", "FrameGeneration", GetFrameGenerationModeName(gpu_frame_generation_mode));
   si.SetStringValue("GPU", "WireframeMode", GetGPUWireframeModeName(gpu_wireframe_mode));
   si.SetBoolValue("GPU", "DisableInterlacing", gpu_disable_interlacing);
   si.SetBoolValue("GPU", "ForceNTSCTimings", gpu_force_ntsc_timings);
@@ -747,6 +754,7 @@ void Settings::FixIncompatibleSettings(bool display_osd_messages)
     g_settings.gpu_force_ntsc_timings = false;
     g_settings.gpu_widescreen_hack = false;
     g_settings.gpu_pgxp_enable = false;
+    g_settings.gpu_frame_generation_mode = GPUFrameGenerationMode::Disabled;
     g_settings.display_24bit_chroma_smoothing = false;
     g_settings.cdrom_read_speedup = 1;
     g_settings.cdrom_seek_speedup = 1;
@@ -788,6 +796,27 @@ void Settings::FixIncompatibleSettings(bool display_osd_messages)
     g_settings.gpu_pgxp_preserve_proj_fp = false;
     g_settings.gpu_pgxp_depth_buffer = false;
     g_settings.gpu_pgxp_disable_2d = false;
+  }
+
+  if (g_settings.gpu_frame_generation_mode != GPUFrameGenerationMode::Disabled)
+  {
+    const char* reason = nullptr;
+    if (!g_settings.gpu_pgxp_enable)
+    {
+      reason = TRANSLATE("OSDMessage", "Frame generation is disabled because PGXP can't be used with this game or "
+                                       "renderer.");
+    }
+    else if (g_settings.IsRunaheadEnabled())
+    {
+      reason = TRANSLATE("OSDMessage", "Frame generation is disabled because runahead is enabled.");
+    }
+
+    if (reason)
+    {
+      if (display_osd_messages)
+        Host::AddKeyedOSDMessage("frame_generation_disabled", reason, Host::OSD_WARNING_DURATION);
+      g_settings.gpu_frame_generation_mode = GPUFrameGenerationMode::Disabled;
+    }
   }
 
 #ifndef ENABLE_MMAP_FASTMEM
@@ -1282,6 +1311,37 @@ const char* Settings::GetDownsampleModeName(GPUDownsampleMode mode)
 const char* Settings::GetDownsampleModeDisplayName(GPUDownsampleMode mode)
 {
   return Host::TranslateToCString("GPUDownsampleMode", s_downsample_mode_display_names[static_cast<int>(mode)]);
+}
+
+static constexpr const std::array s_frame_generation_mode_names = {"Disabled", "RefreshRate", "DoubleRefreshRate"};
+static constexpr const std::array s_frame_generation_mode_display_names = {
+  TRANSLATE_NOOP("GPUFrameGenerationMode", "Disabled"),
+  TRANSLATE_NOOP("GPUFrameGenerationMode", "60 FPS (Console Refresh Rate)"),
+  TRANSLATE_NOOP("GPUFrameGenerationMode", "120 FPS (2x Refresh Rate)")};
+
+std::optional<GPUFrameGenerationMode> Settings::ParseFrameGenerationModeName(const char* str)
+{
+  int index = 0;
+  for (const char* name : s_frame_generation_mode_names)
+  {
+    if (StringUtil::Strcasecmp(name, str) == 0)
+      return static_cast<GPUFrameGenerationMode>(index);
+
+    index++;
+  }
+
+  return std::nullopt;
+}
+
+const char* Settings::GetFrameGenerationModeName(GPUFrameGenerationMode mode)
+{
+  return s_frame_generation_mode_names[static_cast<size_t>(mode)];
+}
+
+const char* Settings::GetFrameGenerationModeDisplayName(GPUFrameGenerationMode mode)
+{
+  return Host::TranslateToCString("GPUFrameGenerationMode",
+                                  s_frame_generation_mode_display_names[static_cast<size_t>(mode)]);
 }
 
 static constexpr const std::array s_wireframe_mode_names = {"Disabled", "OverlayWireframe", "OnlyWireframe"};

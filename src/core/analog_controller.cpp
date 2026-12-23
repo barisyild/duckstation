@@ -124,6 +124,15 @@ bool AnalogController::DoState(StateWrapper& sw, bool apply_input_state)
   return true;
 }
 
+bool AnalogController::DoTransferState(StateWrapper& sw)
+{
+  sw.Do(&m_command_step);
+  sw.Do(&m_rx_buffer);
+  sw.Do(&m_tx_buffer);
+  sw.Do(&m_response_length);
+  return !sw.HasError();
+}
+
 float AnalogController::GetBindState(u32 index) const
 {
   if (index >= static_cast<u32>(Button::Count))

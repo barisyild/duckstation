@@ -216,6 +216,10 @@ using FrameTimeHistory = std::array<float, NUM_FRAME_TIME_SAMPLES>;
 
 float GetFPS();
 float GetVPS();
+
+/// Returns the number of different images which are displayed per second, including those from frame generation.
+float GetPresentedFPS();
+
 float GetEmulationSpeed();
 float GetAverageFrameTime();
 float GetMinimumFrameTime();
@@ -457,6 +461,16 @@ void InvalidateDisplay();
 void CalculateRewindMemoryUsage(u32 num_saves, u32 resolution_scale, u64* ram_usage, u64* vram_usage);
 void ClearMemorySaveStates();
 void SetRunaheadReplayFlag();
+
+//////////////////////////////////////////////////////////////////////////
+// Frame Generation
+//////////////////////////////////////////////////////////////////////////
+
+/// Called when the game starts to display a different part of VRAM, i.e. the image which it has just drawn.
+void OnBufferSwapped();
+
+/// Called some time after TimingEvents::RequestSafePoint(). Does not return if a different state gets loaded.
+void OnSafePoint();
 
 /// Shared socket multiplexer, used by PINE/GDB/etc.
 SocketMultiplexer* GetSocketMultiplexer();

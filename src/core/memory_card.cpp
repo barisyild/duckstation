@@ -45,9 +45,10 @@ void MemoryCard::Reset()
   m_FLAG.no_write_yet = true;
 }
 
-bool MemoryCard::DoState(StateWrapper& sw)
+bool MemoryCard::DoState(StateWrapper& sw, bool is_rollback)
 {
-  if (sw.IsReading())
+  // When rolling back, whatever was written since then never happened, so it must not end up in the file.
+  if (sw.IsReading() && !is_rollback)
     SaveIfChanged(true);
 
   sw.Do(&m_state);
@@ -58,6 +59,14 @@ bool MemoryCard::DoState(StateWrapper& sw)
   sw.Do(&m_last_byte);
   sw.Do(&m_data);
   sw.Do(&m_changed);
+
+  if (sw.IsReading() && is_rollback)
+  {
+    if (m_changed)
+      QueueFileSave();
+    else
+      m_save_event.Deactivate();
+  }
 
   return !sw.HasError();
 }

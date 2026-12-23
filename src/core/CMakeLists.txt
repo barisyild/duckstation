@@ -24,6 +24,8 @@ add_library(core
   cpu_core.cpp
   cpu_core.h
   cpu_core_private.h
+  cpu_data_flow.cpp
+  cpu_data_flow.h
   cpu_disasm.cpp
   cpu_disasm.h
   cpu_pgxp.cpp
@@ -34,6 +36,8 @@ add_library(core
   digital_controller.h
   dma.cpp
   dma.h
+  frame_gen.cpp
+  frame_gen.h
   fullscreen_ui.cpp
   fullscreen_ui.h
   game_database.cpp

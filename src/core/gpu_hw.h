@@ -71,6 +71,11 @@ public:
 
   void UpdateDisplay() override;
 
+  bool SupportsFrameGeneration() const override;
+  bool SaveFrameGenStart(u32 slot, bool save_vram) override;
+  bool DrawFrameGenList(const FrameGen::List& list, u32 slot, float t, bool keep_start) override;
+  void DestroyFrameGenResources() override;
+
 private:
   enum : u32
   {
@@ -136,6 +141,43 @@ private:
     u32 num_uniform_buffer_updates;
   };
 
+  /// The state at the start of a game frame.
+  struct FrameGenStart
+  {
+    FrameGenRegisters regs;
+    std::unique_ptr<GPUTexture> vram_texture;
+    bool has_vram = false;
+  };
+
+  /// Replaces the textures below while a recorded frame is drawn, so that the ones for the current frame stay as is.
+  struct FrameGenTextures
+  {
+    std::unique_ptr<GPUTexture> vram_texture;
+    std::unique_ptr<GPUTexture> vram_depth_texture;
+    std::unique_ptr<GPUTexture> vram_depth_copy_texture;
+    std::unique_ptr<GPUTexture> vram_read_texture;
+    std::unique_ptr<GPUTexture> vram_extract_texture;
+    std::unique_ptr<GPUTexture> vram_extract_depth_texture;
+    std::unique_ptr<GPUTexture> downsample_texture;
+  };
+
+  /// State of the renderer which is not part of the registers.
+  struct FrameGenRenderState
+  {
+    BatchConfig batch;
+    BatchUBOData batch_ubo_data;
+    GSVector4i vram_dirty_draw_rect;
+    GSVector4i vram_dirty_write_rect;
+    GSVector4i current_uv_rect;
+    s32 current_texture_page_offset[2];
+    s32 current_depth;
+    float last_depth_z;
+    u8 texpage_dirty;
+    bool compute_uv_range;
+    bool depth_was_copied;
+    bool texture_window_active;
+  };
+
   static constexpr GSVector4i VRAM_SIZE_RECT = GSVector4i::cxpr(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
   static constexpr GSVector4i INVALID_RECT =
     GSVector4i::cxpr(std::numeric_limits<s32>::max(), std::numeric_limits<s32>::max(), std::numeric_limits<s32>::min(),
@@ -152,6 +194,24 @@ private:
   void DestroyPipelines();
 
   void LoadVertices();
+
+  FrameGenRenderState GetFrameGenRenderState() const;
+  void SetFrameGenRenderState(const FrameGenRenderState& state);
+  bool CreateFrameGenTextures();
+  void SwapFrameGenTextures();
+
+  /// Returns the primitive which has to be drawn for the current command, if a recorded frame is being drawn.
+  const FrameGen::Primitive* GetFrameGenReplayPrimitive();
+
+  /// Adds a primitive to the list that is being recorded. All words of its command must have been read already.
+  FrameGen::Primitive& RecordFrameGenPrimitive(std::span<const u64> maddrs_and_positions);
+
+  /// Returns the address of a word of the current polyline, or zero if it's not known.
+  u32 GetFrameGenPolyLineAddress(u32 buffer_pos) const;
+
+  /// Records a line, or replaces its position and colours if a recorded frame is being drawn.
+  void ProcessFrameGenLine(GPURenderCommand rc, u32 index, u64 maddr_and_start_pos, u64 maddr_and_end_pos,
+                           u32* start_color, u32* end_color, GSVector4* bounds, GSVector4i* rect);
 
   void PrintSettingsToLog();
   void CheckSettings();
@@ -329,4 +389,8 @@ private:
 
   // [depth_test][transparency_mode][render_mode][texture_mode][dithering][interlacing][check_mask]
   DimensionalArray<std::unique_ptr<GPUPipeline>, 2, 2, 2, NUM_TEXTURE_MODES, 5, 5, 2> m_batch_pipelines{};
+
+  std::array<FrameGenStart, 2> m_frame_gen_start;
+  FrameGenRegisters m_frame_gen_saved_registers;
+  FrameGenTextures m_frame_gen_textures;
 };

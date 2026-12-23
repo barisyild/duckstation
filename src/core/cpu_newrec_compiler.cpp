@@ -7,6 +7,7 @@
 #include "common/small_string.h"
 #include "cpu_code_cache.h"
 #include "cpu_core_private.h"
+#include "cpu_data_flow.h"
 #include "cpu_disasm.h"
 #include "cpu_pgxp.h"
 #include "settings.h"
@@ -78,6 +79,12 @@ void CPU::NewRec::Compiler::BeginBlock()
   }
 
   GenerateICacheCheckAndUpdate();
+
+  if (DataFlow::IsEnabled())
+  {
+    const u32 program = DataFlow::AddProgram({m_block->Instructions(), m_block->size}, m_block->pc);
+    GeneratePGXPCallWithMIPSRegs(reinterpret_cast<const void*>(&DataFlow::BeginBlock), program);
+  }
 
   if (g_settings.bios_tty_logging)
   {

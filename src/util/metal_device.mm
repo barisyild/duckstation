@@ -1564,8 +1564,8 @@ void MetalDevice::CommitClear(MetalTexture* tex)
     tex->SetState(GPUTexture::State::Dirty);
 
     // TODO: We could combine it with the current render pass.
-    if (InRenderPass())
-      EndRenderPass();
+    // There can also be a copy in progress, and only one encoder is allowed at a time.
+    EndAnyEncoding();
 
     @autoreleasepool
     {

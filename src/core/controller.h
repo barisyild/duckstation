@@ -68,6 +68,10 @@ public:
   virtual void Reset();
   virtual bool DoState(StateWrapper& sw, bool apply_input_state);
 
+  // Everything about a transfer in progress which isn't covered by DoState(). Games repeat the transfer when it fails
+  // after loading a normal state, but nothing must go wrong because of a rollback.
+  virtual bool DoTransferState(StateWrapper& sw);
+
   // Resets all state for the transferring to/from the device.
   virtual void ResetTransferState();
 
